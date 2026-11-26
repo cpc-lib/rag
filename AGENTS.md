@@ -196,6 +196,9 @@ SSE 事件类型（ChatOrchestrator）：`session` / `search_start` / `search_re
 7. 前端：类型集中在 `api/types.ts`；UI 用 Antd 5，风格简洁明亮；按钮字体清晰；权限相关弹窗用列表勾选（菜单授权与工具授权分两个弹窗），不要做非要求的"灵活配置"
 8. 最小改动原则：不顺手重构无关代码、不重排格式；改动产生的孤儿 import/方法要清理，历史死代码只提示不删除
 9. 不新建文档文件，除非用户明确要求；文档变更与代码变更在同一提交内说明
+10. **Superpowers 文档落盘**：Agent 在 spec / plan 模式下产出的规格文档（spec）与任务清单（plan）必须落地到仓库 `doc/superpowers/spec/` 与 `doc/superpowers/plan/` 目录，文件命名采用 `kebab-case` 并在首行标注关联的 commit；**禁止**把这类文档写到 `.trae/` 等运行时临时目录
+    - spec：完整缺陷分析 / 设计方案 / 风险评估，文件名如 `concurrency-memory-hardening.md`
+    - plan：逐项任务 + 完成状态 + 验证命令 + 关联 spec 链接，文件名与 spec 同名便于对照
 
 ## 9. 常见坑位
 
