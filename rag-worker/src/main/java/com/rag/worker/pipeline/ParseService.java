@@ -23,8 +23,6 @@ import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.poi.hwpf.HWPFDocument;
 import org.apache.poi.hwpf.usermodel.Paragraph;
 import org.apache.poi.hwpf.usermodel.Range;
-import org.apache.poi.hwpf.usermodel.Table;
-import org.apache.poi.hwpf.usermodel.TableRow;
 import org.apache.poi.ooxml.util.SAXHelper;
 import org.apache.poi.openxml4j.opc.OPCPackage;
 import org.apache.poi.openxml4j.opc.PackageAccess;
@@ -586,45 +584,102 @@ public class ParseService {
         }
     }
 
-    /** .doc 正文：表格区间整体抽成 Markdown 表格，其余段落按纯文本输出。 */
+    /** .doc 正文：按段落表格层级重建表格（支持单元格内嵌表格），其余段落按纯文本输出。 */
     private static void docBodyMarkdown(Range range, StringBuilder out, List<String> warnings) {
+        Deque<HwpfTable> tables = new ArrayDeque<>();
         int paragraphs = range.numParagraphs();
         for (int i = 0; i < paragraphs; i++) {
             Paragraph paragraph = range.getParagraph(i);
-            if (paragraph.isInTable()) {
-                Table table = range.getTable(paragraph);
-                if (table != null && table.numRows() > 0) {
-                    out.append(docTableMarkdown(table));
-                    // 表格在 HWPF 中按段落区间存储，跳过已渲染的其余段落
-                    i += Math.max(0, table.numParagraphs() - 1);
-                    continue;
+            String raw = paragraph.text();
+            int level = paragraph.isInTable() ? Math.max(1, paragraph.getTableLevel()) : 0;
+            while (!tables.isEmpty() && tables.size() > level) {
+                closeHwpfTable(tables.pop(), tables, out);
+            }
+            if (level == 0) {
+                String text = cleanDocText(raw);
+                if (!text.isEmpty()) {
+                    out.append(text).append('\n');
+                }
+            } else {
+                if (tables.size() < level) {
+                    // 进入单元格内嵌表格前先落定外层当前单元格，否则内层结束后的文本会并入同一格
+                    if (!tables.isEmpty()) {
+                        tables.peek().addCell("");
+                    }
+                    tables.push(new HwpfTable());
+                }
+                HwpfTable table = tables.peek();
+                String text = cleanDocText(raw);
+                if (paragraph.isTableRowEnd()) {
+                    // 行结束段落本身是段落标记，不是单元格内容
+                    if (!text.isEmpty()) {
+                        table.addCell(text);
+                    }
+                    table.endRow();
+                } else if (raw.endsWith("\u0007")) {
+                    table.addCell(text);
+                } else if (level >= 2) {
+                    // 嵌套层 POI 不暴露可靠的单元格结束符，按"一段一格"处理，至少保证内容不串行
+                    table.addCell(text);
+                } else {
+                    table.appendToCell(text);
                 }
             }
-            String text = cleanDocText(paragraph.text());
-            if (text.isEmpty()) {
-                continue;
-            }
-            out.append(text).append('\n');
             if (out.length() > MAX_DOC_CHARS) {
                 warnings.add("Word 内容超过 " + MAX_DOC_CHARS + " 字符，已截断后续内容");
                 return;
             }
         }
+        while (!tables.isEmpty()) {
+            closeHwpfTable(tables.pop(), tables, out);
+        }
     }
 
-    private static String docTableMarkdown(Table table) {
-        List<List<TableModel.Cell>> grid = new ArrayList<>();
-        for (int r = 0; r < table.numRows(); r++) {
-            TableRow row = table.getRow(r);
-            List<TableModel.Cell> cells = new ArrayList<>();
-            for (int c = 0; c < row.numCells(); c++) {
-                cells.add(TableModel.Cell.of(cleanDocText(row.getCell(c).text())));
+    private static void closeHwpfTable(HwpfTable table, Deque<HwpfTable> tables, StringBuilder out) {
+        table.endRow();
+        String markdown = table.grid.isEmpty() ? "" : new TableModel(null, 0, table.grid).toMarkdown();
+        if (tables.isEmpty()) {
+            out.append(markdown);
+            for (String nested : table.nested) {
+                out.append(nested);
             }
-            if (!cells.isEmpty()) {
-                grid.add(cells);
+        } else {
+            tables.peek().nested.add(markdown);
+            tables.peek().nested.addAll(table.nested);
+        }
+    }
+
+    /** .doc 表格解析状态：cell 缓存同一单元格内的连续段落，层级由 {@code Paragraph.getTableLevel()} 决定。 */
+    private static final class HwpfTable {
+
+        private final List<List<TableModel.Cell>> grid = new ArrayList<>();
+        private final List<String> nested = new ArrayList<>();
+        private List<TableModel.Cell> row = new ArrayList<>();
+        private StringBuilder cell = new StringBuilder();
+
+        private void appendToCell(String text) {
+            if (!text.isEmpty()) {
+                if (cell.length() > 0) {
+                    cell.append(' ');
+                }
+                cell.append(text);
             }
         }
-        return new TableModel(null, 0, grid).toMarkdown();
+
+        private void addCell(String text) {
+            if (!text.isEmpty()) {
+                appendToCell(text);
+            }
+            row.add(TableModel.Cell.of(cell.toString()));
+            cell = new StringBuilder();
+        }
+
+        private void endRow() {
+            if (!row.isEmpty()) {
+                grid.add(row);
+                row = new ArrayList<>();
+            }
+        }
     }
 
     /** HWPF 文本含 \r、单元格结束符 \u0007、手动换行 \u000b，统一清洗为普通文本。 */

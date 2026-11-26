@@ -1,0 +1,57 @@
+package com.rag.worker.pipeline;
+
+import com.rag.api.infrastructure.persistence.entity.DocumentEntity;
+import com.rag.worker.infrastructure.llm.VisionClient;
+import com.rag.worker.infrastructure.ocr.OcrService;
+import com.rag.worker.infrastructure.storage.ObjectStorage;
+import org.junit.jupiter.api.Test;
+
+import java.io.ByteArrayInputStream;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+/**
+ * 真实 Word 97-2003 样本回归（样本取自 Apache POI test-data，Apache-2.0）：
+ * <ul>
+ *   <li>{@code innertable.doc}：外层 4 列表格，某个单元格内嵌 2×2 表格；</li>
+ *   <li>{@code table-merges.doc}：含横向合并产生的空单元格。</li>
+ * </ul>
+ */
+class ParseServiceDocTest {
+
+    @Test
+    void innertableDocKeepsOuterCellsAndRendersInnerTable() throws Exception {
+        String text = parse("innertable.doc");
+
+        assertTrue(text.contains("| A | B | C |"), text);
+        assertTrue(text.contains("| D | E | F | G |"), text);
+        assertTrue(text.contains("| H | I | J |"), text);
+        // 内嵌表格单独渲染，内容不串进外层单元格
+        assertTrue(text.contains("| 1 | 2 |"), text);
+        assertTrue(text.contains("| 3 | 4 |"), text);
+    }
+
+    @Test
+    void tableMergesDocKeepsMergedBlankCells() throws Exception {
+        String text = parse("table-merges.doc");
+
+        assertTrue(text.contains("| A | B |"), text);
+        assertTrue(text.contains("| C | D | E | F |"), text);
+        assertTrue(text.contains("|  | G | H | I J |"), text);
+        assertTrue(text.contains("| K |"), text);
+    }
+
+    private String parse(String resource) throws Exception {
+        byte[] bytes = getClass().getResourceAsStream("/doc/" + resource).readAllBytes();
+        ObjectStorage minio = mock(ObjectStorage.class);
+        when(minio.download(anyString())).thenReturn(new ByteArrayInputStream(bytes));
+        ParseService service = new ParseService(minio, mock(OcrService.class), mock(VisionClient.class));
+        DocumentEntity doc = new DocumentEntity();
+        doc.setFileName(resource);
+        doc.setObjectKey("tenant/kb/doc");
+        return service.parse(doc, null).pages().get(0).text();
+    }
+}
