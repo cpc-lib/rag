@@ -46,6 +46,13 @@ class ParseServiceFormatTest {
     }
 
     @Test
+    void legacyDocIsRoutedToWordParser() {
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> parse("legacy.doc", "not-a-real-doc"));
+        assertTrue(error.getMessage().startsWith("Word 解析失败"), error.getMessage());
+    }
+
+    @Test
     void unsupportedExtensionFailsWithoutRetry() {
         assertThrows(NonRetryableException.class, () -> parse("slides.pptx", "binary"));
         assertThrows(NonRetryableException.class, () -> parse("noext", "binary"));

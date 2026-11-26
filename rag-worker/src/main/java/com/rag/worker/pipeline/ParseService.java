@@ -20,10 +20,16 @@ import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
+import org.apache.poi.hwpf.HWPFDocument;
+import org.apache.poi.hwpf.usermodel.Paragraph;
+import org.apache.poi.hwpf.usermodel.Range;
+import org.apache.poi.hwpf.usermodel.Table;
+import org.apache.poi.hwpf.usermodel.TableRow;
 import org.apache.poi.ooxml.util.SAXHelper;
 import org.apache.poi.openxml4j.opc.OPCPackage;
 import org.apache.poi.openxml4j.opc.PackageAccess;
 import org.apache.poi.openxml4j.opc.PackagePart;
+import org.apache.poi.poifs.filesystem.POIFSFileSystem;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.util.CellRangeAddress;
 import org.apache.poi.xssf.eventusermodel.XSSFReader;
@@ -50,6 +56,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -103,6 +111,8 @@ public class ParseService {
     private static final Pattern HEADING_PATTERN = Pattern.compile("(?i)(?:heading|标题)\\s*(\\d)");
     /** Word 单文档最大提取字符数，超出截断并告警。 */
     private static final int MAX_DOCX_CHARS = 8_000_000;
+    /** .doc（HWPF）单文档最大提取字符数，超出截断并告警。 */
+    private static final int MAX_DOC_CHARS = 8_000_000;
     /** Excel 流式渲染窗口：每积累这么多行就渲染并释放，堆占用只与窗口大小相关。 */
     private static final int XLSX_WINDOW_ROWS = 2000;
     /** 单文档最多扫描的 Excel 行数，超出截断并告警。 */
@@ -142,6 +152,9 @@ public class ParseService {
         }
         if ("docx".equals(ext)) {
             return parseDocx(doc);
+        }
+        if ("doc".equals(ext)) {
+            return parseDoc(doc);
         }
         byte[] bytes;
         try (var in = minio.download(doc.getObjectKey())) {
@@ -308,17 +321,11 @@ public class ParseService {
             throw new IllegalStateException("Word 文档缺少正文部件");
         }
         StringBuilder out = new StringBuilder();
-        List<List<TableModel.Cell>> grid = null;
-        List<TableModel.Cell> row = null;
-        StringBuilder cell = null;
+        Deque<DocxTable> tables = new ArrayDeque<>();
         StringBuilder para = null;
         String paraStyle = null;
         Integer outlineLvl = null;
-        int cellSpan = 1;
         int depth = 0;
-        int tblDepth = -1;
-        int trDepth = -1;
-        int tcDepth = -1;
         int paraDepth = -1;
         int textDepth = -1;
         try (InputStream in = part.getInputStream()) {
@@ -331,35 +338,33 @@ public class ParseService {
                         continue;
                     }
                     switch (xml.getLocalName()) {
-                        case "tbl" -> {
-                            if (grid == null) {
-                                grid = new ArrayList<>();
-                                tblDepth = depth;
-                            }
-                        }
+                        case "tbl" -> tables.push(new DocxTable(depth));
                         case "tr" -> {
-                            if (grid != null && depth == tblDepth + 1) {
-                                row = new ArrayList<>();
-                                trDepth = depth;
+                            DocxTable table = tables.peek();
+                            if (table != null && depth == table.tblDepth + 1) {
+                                table.row = new ArrayList<>();
+                                table.trDepth = depth;
                             }
                         }
                         case "tc" -> {
-                            if (row != null && depth == trDepth + 1) {
-                                cell = new StringBuilder();
-                                cellSpan = 1;
-                                tcDepth = depth;
+                            DocxTable table = tables.peek();
+                            if (table != null && table.row != null && depth == table.trDepth + 1) {
+                                table.cell = new StringBuilder();
+                                table.cellSpan = 1;
+                                table.tcDepth = depth;
                             }
                         }
                         case "gridSpan" -> {
-                            if (cell != null) {
+                            DocxTable table = tables.peek();
+                            if (table != null && table.cell != null) {
                                 Integer span = intAttr(xml, "val");
                                 if (span != null && span > 0) {
-                                    cellSpan = span;
+                                    table.cellSpan = span;
                                 }
                             }
                         }
                         case "p" -> {
-                            if (grid == null) {
+                            if (tables.isEmpty()) {
                                 para = new StringBuilder();
                                 paraStyle = null;
                                 outlineLvl = null;
@@ -377,14 +382,16 @@ public class ParseService {
                             }
                         }
                         case "t" -> {
-                            if (cell != null || para != null) {
+                            DocxTable table = tables.peek();
+                            if ((table != null && table.cell != null) || para != null) {
                                 textDepth = depth;
                             }
                         }
                         case "tab", "br", "cr" -> {
                             if (textDepth == -1) {
-                                if (cell != null) {
-                                    cell.append(' ');
+                                DocxTable table = tables.peek();
+                                if (table != null && table.cell != null) {
+                                    table.cell.append(' ');
                                 } else if (para != null) {
                                     para.append(' ');
                                 }
@@ -395,8 +402,9 @@ public class ParseService {
                     }
                 } else if (event == XMLStreamReader.CHARACTERS || event == XMLStreamReader.CDATA) {
                     if (textDepth != -1) {
-                        if (cell != null) {
-                            cell.append(xml.getText());
+                        DocxTable table = tables.peek();
+                        if (table != null && table.cell != null) {
+                            table.cell.append(xml.getText());
                         } else if (para != null) {
                             para.append(xml.getText());
                         }
@@ -410,35 +418,46 @@ public class ParseService {
                                 }
                             }
                             case "p" -> {
-                                if (grid == null && depth == paraDepth) {
+                                if (tables.isEmpty() && depth == paraDepth) {
                                     appendDocxParagraph(out, para, paraStyle, outlineLvl, styles);
                                     para = null;
                                     paraDepth = -1;
                                 }
                             }
                             case "tc" -> {
-                                if (cell != null && depth == tcDepth) {
-                                    row.add(new TableModel.Cell(cell.toString(), cellSpan, 1));
-                                    cell = null;
-                                    tcDepth = -1;
+                                DocxTable table = tables.peek();
+                                if (table != null && table.cell != null && depth == table.tcDepth) {
+                                    table.row.add(new TableModel.Cell(table.cell.toString(), table.cellSpan, 1));
+                                    table.cell = null;
+                                    table.tcDepth = -1;
                                 }
                             }
                             case "tr" -> {
-                                if (row != null && grid != null && depth == trDepth) {
-                                    if (!row.isEmpty()) {
-                                        grid.add(row);
+                                DocxTable table = tables.peek();
+                                if (table != null && table.row != null && depth == table.trDepth) {
+                                    if (!table.row.isEmpty()) {
+                                        table.grid.add(table.row);
                                     }
-                                    row = null;
-                                    trDepth = -1;
+                                    table.row = null;
+                                    table.trDepth = -1;
                                 }
                             }
                             case "tbl" -> {
-                                if (grid != null && depth == tblDepth) {
-                                    if (!grid.isEmpty()) {
-                                        out.append(new TableModel(null, 0, grid).toMarkdown());
+                                DocxTable table = tables.peek();
+                                if (table != null && depth == table.tblDepth) {
+                                    tables.pop();
+                                    String markdown = table.grid.isEmpty()
+                                            ? "" : new TableModel(null, 0, table.grid).toMarkdown();
+                                    if (tables.isEmpty()) {
+                                        out.append(markdown);
+                                        for (String nested : table.nested) {
+                                            out.append(nested);
+                                        }
+                                    } else {
+                                        // Markdown 不支持嵌套表：内层表渲染后紧随最外层表输出，保证内容不丢
+                                        tables.peek().nested.add(markdown);
+                                        tables.peek().nested.addAll(table.nested);
                                     }
-                                    grid = null;
-                                    tblDepth = -1;
                                 }
                             }
                             default -> {
@@ -455,6 +474,23 @@ public class ParseService {
             xml.close();
         }
         return out.toString();
+    }
+
+    /** docx 表格解析状态：支持单元格内嵌表格，内层表渲染结果暂存到外层表的 nested 列表。 */
+    private static final class DocxTable {
+
+        private final int tblDepth;
+        private final List<List<TableModel.Cell>> grid = new ArrayList<>();
+        private final List<String> nested = new ArrayList<>();
+        private List<TableModel.Cell> row;
+        private StringBuilder cell;
+        private int cellSpan = 1;
+        private int trDepth = -1;
+        private int tcDepth = -1;
+
+        private DocxTable(int tblDepth) {
+            this.tblDepth = tblDepth;
+        }
     }
 
     /** 段落输出：识别到标题层级则加 Markdown 标题前缀，空段落跳过。 */
@@ -517,6 +553,86 @@ public class ParseService {
             }
         }
         return null;
+    }
+
+    /**
+     * Word 97-2003（.doc）解析：HWPF 是二进制格式且无流式 API，只能整包读取；
+     * 用 POIFS 随机访问临时文件，避免再额外复制一份 byte[]，上传上限保持 50MB。
+     */
+    private ParseOutcome parseDoc(DocumentEntity doc) {
+        Path tmp = null;
+        try (InputStream in = minio.download(doc.getObjectKey())) {
+            tmp = Files.createTempFile("rag-doc-", ".doc");
+            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+            StringBuilder out = new StringBuilder();
+            List<String> warnings = new ArrayList<>();
+            try (POIFSFileSystem fs = new POIFSFileSystem(tmp.toFile(), true);
+                 HWPFDocument word = new HWPFDocument(fs.getRoot())) {
+                docBodyMarkdown(word.getRange(), out, warnings);
+            }
+            List<RawPage> pages = new ArrayList<>();
+            pages.add(new RawPage(0, out.toString()));
+            return new ParseOutcome(pages, warnings);
+        } catch (Exception e) {
+            throw new IllegalStateException("Word 解析失败: " + e.getMessage(), e);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 临时文件清理失败不影响解析结果
+                }
+            }
+        }
+    }
+
+    /** .doc 正文：表格区间整体抽成 Markdown 表格，其余段落按纯文本输出。 */
+    private static void docBodyMarkdown(Range range, StringBuilder out, List<String> warnings) {
+        int paragraphs = range.numParagraphs();
+        for (int i = 0; i < paragraphs; i++) {
+            Paragraph paragraph = range.getParagraph(i);
+            if (paragraph.isInTable()) {
+                Table table = range.getTable(paragraph);
+                if (table != null && table.numRows() > 0) {
+                    out.append(docTableMarkdown(table));
+                    // 表格在 HWPF 中按段落区间存储，跳过已渲染的其余段落
+                    i += Math.max(0, table.numParagraphs() - 1);
+                    continue;
+                }
+            }
+            String text = cleanDocText(paragraph.text());
+            if (text.isEmpty()) {
+                continue;
+            }
+            out.append(text).append('\n');
+            if (out.length() > MAX_DOC_CHARS) {
+                warnings.add("Word 内容超过 " + MAX_DOC_CHARS + " 字符，已截断后续内容");
+                return;
+            }
+        }
+    }
+
+    private static String docTableMarkdown(Table table) {
+        List<List<TableModel.Cell>> grid = new ArrayList<>();
+        for (int r = 0; r < table.numRows(); r++) {
+            TableRow row = table.getRow(r);
+            List<TableModel.Cell> cells = new ArrayList<>();
+            for (int c = 0; c < row.numCells(); c++) {
+                cells.add(TableModel.Cell.of(cleanDocText(row.getCell(c).text())));
+            }
+            if (!cells.isEmpty()) {
+                grid.add(cells);
+            }
+        }
+        return new TableModel(null, 0, grid).toMarkdown();
+    }
+
+    /** HWPF 文本含 \r、单元格结束符 \u0007、手动换行 \u000b，统一清洗为普通文本。 */
+    private static String cleanDocText(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replace('\u0007', ' ').replace('\u000b', '\n').replace('\r', '\n').strip();
     }
 
     /**

@@ -11,6 +11,7 @@ import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
 import org.apache.poi.xwpf.usermodel.XWPFTable;
+import org.apache.poi.xwpf.usermodel.XWPFTableCell;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
@@ -178,6 +179,30 @@ class ParseServiceTableTest {
 
         assertTrue(text.contains("段落0"), text.substring(0, Math.min(100, text.length())));
         assertTrue(text.contains("段落2999"));
+    }
+
+    @Test
+    void docxNestedTableKeepsInnerContent() throws Exception {
+        byte[] bytes;
+        try (XWPFDocument document = new XWPFDocument()) {
+            XWPFTable outer = document.createTable(1, 2);
+            outer.getRow(0).getCell(0).setText("外层A");
+            XWPFTableCell host = outer.getRow(0).getCell(1);
+            host.setText("外层B");
+            var cursor = host.getParagraphs().get(0).getCTP().newCursor();
+            XWPFTable inner = host.insertNewTbl(cursor);
+            inner.createRow().createCell().setText("内层1");
+            inner.createRow().createCell().setText("内层2");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            document.write(out);
+            bytes = out.toByteArray();
+        }
+
+        String text = parse("nested.docx", bytes).pages().get(0).text();
+
+        assertTrue(text.contains("外层A"), text);
+        assertTrue(text.contains("内层1"), text);
+        assertTrue(text.contains("内层2"), text);
     }
 
     private ParseService.ParseOutcome parse(String fileName, String content) throws Exception {
