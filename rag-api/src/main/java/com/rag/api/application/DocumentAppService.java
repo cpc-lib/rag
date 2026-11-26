@@ -81,7 +81,7 @@ public class DocumentAppService {
         if (!ALLOWED_EXT.contains(ext)) {
             throw BizException.badRequest("不支持的文件类型: " + ext + "（允许: txt/md/html/pdf/docx/xlsx/png/jpg/jpeg）");
         }
-        checkDocumentSize(fileSize);
+        checkDocumentSize(fileSize, ext);
         quotaService.checkStorage(s.tenantId(), fileSize);
         return kb;
     }
@@ -134,7 +134,7 @@ public class DocumentAppService {
         if (!ALLOWED_EXT.contains(ext)) {
             throw BizException.badRequest("不支持的文件类型: " + ext + "（允许: txt/md/html/pdf/docx/xlsx/png/jpg/jpeg）");
         }
-        checkDocumentSize(file.getSize());
+        checkDocumentSize(file.getSize(), ext);
         quotaService.checkStorage(s.tenantId(), file.getSize());
 
         String objectKey = "%s/%d/%s/%s.%s".formatted(s.tenantId(), kbId,
@@ -422,8 +422,10 @@ public class DocumentAppService {
         log.info("文档已删除 doc={} kb={}", doc.getId(), kb.getId());
     }
 
-    /** 文档类文件大小上限：PDF/Office 解析需整棵对象树进内存，500MB 级易触发 Worker OOM。 */
-    private static final long MAX_DOCUMENT_BYTES = 100L * 1024 * 1024;
+    /** 文档类最大 50MB：PDF/DOCX/XLSX POI DOM 解析 + PDFBox 全量加载在大文件下易 OOM。 */
+    private static final long MAX_DOCUMENT_BYTES = 50L * 1024 * 1024;
+    /** 图片类（png/jpg/jpeg）Vision 切片通常几 MB，保守上限 100MB 供扫描页 OCR。 */
+    private static final long MAX_IMAGE_BYTES = 100L * 1024 * 1024;
 
     private IndexCleanupTaskEntity buildMilvusCleanupTask(DocumentEntity doc, String error) {
         IndexCleanupTaskEntity task = new IndexCleanupTaskEntity();
@@ -437,10 +439,14 @@ public class DocumentAppService {
         return task;
     }
 
-    private void checkDocumentSize(long fileSize) {
-        if (fileSize > MAX_DOCUMENT_BYTES) {
-            throw BizException.badRequest("文档类文件最大 100MB（当前 %dMB），请拆分后再上传"
-                    .formatted(fileSize / 1024 / 1024));
+    private void checkDocumentSize(long fileSize, String ext) {
+        boolean isImage = "png".equals(ext) || "jpg".equals(ext) || "jpeg".equals(ext);
+        long limit = isImage ? MAX_IMAGE_BYTES : MAX_DOCUMENT_BYTES;
+        if (fileSize > limit) {
+            String kind = isImage ? "图片" : "文档";
+            throw BizException.badRequest(
+                    "%s类文件最大 %dMB（当前 %dMB），请拆分或压缩后上传".formatted(
+                            kind, limit / 1024 / 1024, fileSize / 1024 / 1024));
         }
     }
 
