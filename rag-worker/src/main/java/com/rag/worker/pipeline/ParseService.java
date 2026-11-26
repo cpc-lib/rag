@@ -23,6 +23,8 @@ import org.apache.pdfbox.text.PDFTextStripper;
 import org.apache.poi.hwpf.HWPFDocument;
 import org.apache.poi.hwpf.usermodel.Paragraph;
 import org.apache.poi.hwpf.usermodel.Range;
+import org.apache.poi.hwpf.usermodel.Table;
+import org.apache.poi.hwpf.usermodel.TableRow;
 import org.apache.poi.ooxml.util.SAXHelper;
 import org.apache.poi.openxml4j.opc.OPCPackage;
 import org.apache.poi.openxml4j.opc.PackageAccess;
@@ -584,72 +586,92 @@ public class ParseService {
         }
     }
 
-    /** .doc 正文：按段落表格层级重建表格（支持单元格内嵌表格），其余段落按纯文本输出。 */
+    /** .doc 正文：按段落表格层级重建表格，嵌套表用 POI Table 模型解析，其余段落按纯文本输出。 */
     private static void docBodyMarkdown(Range range, StringBuilder out, List<String> warnings) {
-        Deque<HwpfTable> tables = new ArrayDeque<>();
+        HwpfTable outer = null;
+        int previousLevel = 0;
         int paragraphs = range.numParagraphs();
         for (int i = 0; i < paragraphs; i++) {
             Paragraph paragraph = range.getParagraph(i);
             String raw = paragraph.text();
             int level = paragraph.isInTable() ? Math.max(1, paragraph.getTableLevel()) : 0;
-            while (!tables.isEmpty() && tables.size() > level) {
-                closeHwpfTable(tables.pop(), tables, out);
-            }
             if (level == 0) {
+                if (outer != null) {
+                    closeHwpfTable(outer, out);
+                    outer = null;
+                }
                 String text = cleanDocText(raw);
                 if (!text.isEmpty()) {
                     out.append(text).append('\n');
                 }
-            } else {
-                if (tables.size() < level) {
-                    // 进入单元格内嵌表格前先落定外层当前单元格，否则内层结束后的文本会并入同一格
-                    if (!tables.isEmpty()) {
-                        tables.peek().addCell("");
+            } else if (level > 1) {
+                // 嵌套表：POI 的 Table 模型能按表属性还原行/单元格（含多段落单元格），
+                // 但仅允许在表格首段调用；首个嵌套段到来时整表解析并跳过其段落区间
+                if (level > previousLevel && outer != null) {
+                    try {
+                        Table nested = range.getTable(paragraph);
+                        outer.addCell("");
+                        outer.nested.add(hwpfTableMarkdown(nested));
+                        i += Math.max(0, nested.numParagraphs() - 1);
+                    } catch (RuntimeException e) {
+                        outer.appendToCell(cleanDocText(raw));
                     }
-                    tables.push(new HwpfTable());
                 }
-                HwpfTable table = tables.peek();
+            } else {
+                if (outer == null) {
+                    outer = new HwpfTable();
+                }
                 String text = cleanDocText(raw);
                 if (paragraph.isTableRowEnd()) {
                     // 行结束段落本身是段落标记，不是单元格内容
                     if (!text.isEmpty()) {
-                        table.addCell(text);
+                        outer.addCell(text);
                     }
-                    table.endRow();
+                    outer.endRow();
                 } else if (raw.endsWith("\u0007")) {
-                    table.addCell(text);
-                } else if (level >= 2) {
-                    // 嵌套层 POI 不暴露可靠的单元格结束符，按"一段一格"处理，至少保证内容不串行
-                    table.addCell(text);
+                    outer.addCell(text);
                 } else {
-                    table.appendToCell(text);
+                    outer.appendToCell(text);
                 }
             }
+            previousLevel = level;
             if (out.length() > MAX_DOC_CHARS) {
                 warnings.add("Word 内容超过 " + MAX_DOC_CHARS + " 字符，已截断后续内容");
                 return;
             }
         }
-        while (!tables.isEmpty()) {
-            closeHwpfTable(tables.pop(), tables, out);
+        if (outer != null) {
+            closeHwpfTable(outer, out);
         }
     }
 
-    private static void closeHwpfTable(HwpfTable table, Deque<HwpfTable> tables, StringBuilder out) {
+    private static void closeHwpfTable(HwpfTable table, StringBuilder out) {
         table.endRow();
-        String markdown = table.grid.isEmpty() ? "" : new TableModel(null, 0, table.grid).toMarkdown();
-        if (tables.isEmpty()) {
-            out.append(markdown);
-            for (String nested : table.nested) {
-                out.append(nested);
-            }
-        } else {
-            tables.peek().nested.add(markdown);
-            tables.peek().nested.addAll(table.nested);
+        if (!table.grid.isEmpty()) {
+            out.append(new TableModel(null, 0, table.grid).toMarkdown());
+        }
+        for (String nested : table.nested) {
+            out.append(nested);
         }
     }
 
-    /** .doc 表格解析状态：cell 缓存同一单元格内的连续段落，层级由 {@code Paragraph.getTableLevel()} 决定。 */
+    /** 嵌套表整体渲染：Table API 已按行结束符划分单元格，多段落单元格会合并为一个格子。 */
+    private static String hwpfTableMarkdown(Table table) {
+        List<List<TableModel.Cell>> grid = new ArrayList<>();
+        for (int r = 0; r < table.numRows(); r++) {
+            TableRow row = table.getRow(r);
+            List<TableModel.Cell> cells = new ArrayList<>();
+            for (int c = 0; c < row.numCells(); c++) {
+                cells.add(TableModel.Cell.of(cleanDocText(row.getCell(c).text())));
+            }
+            if (!cells.isEmpty()) {
+                grid.add(cells);
+            }
+        }
+        return new TableModel(null, 0, grid).toMarkdown();
+    }
+
+    /** .doc 外层表格解析状态：cell 缓存同一单元格内的连续段落，nested 保存内嵌表渲染结果。 */
     private static final class HwpfTable {
 
         private final List<List<TableModel.Cell>> grid = new ArrayList<>();
