@@ -94,6 +94,10 @@ rag:
     embedding-concurrency: ${RAG_EMBEDDING_CONCURRENCY:8}
     # 同时处理的文档数（每个文档占 1 个线程；需 ≤ 租户 max_mq_concurrency，否则多余任务会排队重试）
     ingest-concurrency: ${RAG_INGEST_CONCURRENCY:2}
+    # 运行中任务的心跳刷新间隔：单阶段耗时再长也会保活，避免被僵尸扫描误判重复投递
+    task-heartbeat-interval-ms: ${RAG_TASK_HEARTBEAT_INTERVAL_MS:60000}
+    # 僵尸任务判定阈值（分钟）：需明显大于心跳间隔；进程崩溃后最迟该时长内重投
+    stale-task-minutes: ${RAG_STALE_TASK_MINUTES:15}
 
 logging:
   level:

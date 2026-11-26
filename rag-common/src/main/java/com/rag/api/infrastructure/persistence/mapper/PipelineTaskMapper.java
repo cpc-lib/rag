@@ -21,6 +21,9 @@ public interface PipelineTaskMapper {
     /** 任务心跳：长耗时任务在各阶段刷新 updated_at，避免被僵尸任务扫描误判重复投递。 */
     int touchRunningByDocumentId(@Param("documentId") Long documentId);
 
+    /** 任务心跳（按任务 ID）：由运行中任务注册表定时刷新，单阶段耗时长时也能持续保活。 */
+    int touchRunningById(@Param("id") Long id);
+
     int insert(PipelineTaskEntity entity);
 
     int updateById(PipelineTaskEntity entity);

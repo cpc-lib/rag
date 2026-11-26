@@ -20,27 +20,39 @@ import org.apache.pdfbox.pdmodel.graphics.image.PDImage;
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject;
 import org.apache.pdfbox.rendering.PDFRenderer;
 import org.apache.pdfbox.text.PDFTextStripper;
-import org.apache.poi.ss.usermodel.CellType;
+import org.apache.poi.ooxml.util.SAXHelper;
+import org.apache.poi.openxml4j.opc.OPCPackage;
+import org.apache.poi.openxml4j.opc.PackageAccess;
+import org.apache.poi.openxml4j.opc.PackagePart;
 import org.apache.poi.ss.usermodel.DataFormatter;
 import org.apache.poi.ss.util.CellRangeAddress;
-import org.apache.poi.xssf.usermodel.XSSFCell;
-import org.apache.poi.xssf.usermodel.XSSFRow;
-import org.apache.poi.xssf.usermodel.XSSFSheet;
-import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+import org.apache.poi.xssf.eventusermodel.XSSFReader;
+import org.apache.poi.xssf.eventusermodel.XSSFSheetXMLHandler;
+import org.apache.poi.xssf.model.SharedStrings;
+import org.apache.poi.xssf.model.StylesTable;
+import org.apache.poi.xssf.usermodel.XSSFComment;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
 import org.apache.poi.xwpf.usermodel.XWPFParagraph;
 import org.apache.poi.xwpf.usermodel.XWPFTable;
 import org.apache.poi.xwpf.usermodel.XWPFTableCell;
 import org.apache.poi.xwpf.usermodel.XWPFTableRow;
 import org.springframework.stereotype.Service;
+import org.xml.sax.InputSource;
+import org.xml.sax.XMLReader;
 
 import javax.imageio.ImageIO;
+import javax.xml.stream.XMLInputFactory;
+import javax.xml.stream.XMLStreamReader;
 import java.awt.geom.Point2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -89,6 +101,18 @@ public class ParseService {
 
     /** Excel 单元格显示格式化（日期/金额/编号按单元格格式输出，避免变成浮点串）。 */
     private static final DataFormatter FORMATTER = new DataFormatter();
+    /** Excel 流式渲染窗口：每积累这么多行就渲染并释放，堆占用只与窗口大小相关。 */
+    private static final int XLSX_WINDOW_ROWS = 2000;
+    /** 单文档最多扫描的 Excel 行数，超出截断并告警。 */
+    private static final int MAX_XLSX_ROWS = 200_000;
+    /** 单文档最多渲染的 Excel 字符数，超出截断并告警。 */
+    private static final int MAX_XLSX_CHARS = 8_000_000;
+    /** 单 Sheet 最大列数，防御异常 dimension/稀疏远端列导致逐列填充爆内存。 */
+    private static final int MAX_XLSX_COLS = 1024;
+    /** 预扫描最多处理的合并区域数量。 */
+    private static final int MAX_XLSX_MERGES = 10_000;
+    /** 合并区域展开上限（覆盖格子登记量），超大合并只保留起点不展开。 */
+    private static final long MAX_XLSX_MERGE_AREA = 100_000L;
 
     /**
      * PDF 图片素材：page 从 0 起，png 为归一化后的 PNG 字节，hash 为前 8 位 SHA-256（去重与命名）。
@@ -109,17 +133,20 @@ public class ParseService {
     private final VisionClient visionClient;
 
     public ParseOutcome parse(DocumentEntity doc, ModelEntity vision) {
+        String ext = extOf(doc.getFileName());
+        // Excel 走流式：先落临时文件再逐 Sheet 事件解析，避免整包 byte[] 与 POI 对象树同时驻留堆内存
+        if ("xlsx".equals(ext)) {
+            return parseXlsx(doc);
+        }
         byte[] bytes;
         try (var in = minio.download(doc.getObjectKey())) {
             bytes = in.readAllBytes();
         } catch (Exception e) {
             throw new IllegalStateException("文件下载失败: " + e.getMessage(), e);
         }
-        String ext = extOf(doc.getFileName());
         return switch (ext) {
             case "csv" -> parseCsv(bytes);
             case "docx" -> parseDocx(bytes);
-            case "xlsx" -> parseXlsx(bytes);
             case "pdf" -> parsePdf(doc, vision, bytes);
             case "html", "htm" -> parseHtml(bytes);
             case "png", "jpg", "jpeg" -> parseImage(doc, vision, bytes, ext);
@@ -286,11 +313,31 @@ public class ParseService {
         return 1;
     }
 
-    private ParseOutcome parseXlsx(byte[] bytes) {
-        try {
-            return new ParseOutcome(xlsxPages(bytes), new ArrayList<>());
+    /**
+     * Excel 流式解析：对象存储 → 临时文件（避免整包 byte[] 与 POI 对象树同时驻留堆内存）→
+     * SAX 事件逐行渲染 Markdown，按窗口释放，内存只与单窗口行数相关。
+     */
+    private ParseOutcome parseXlsx(DocumentEntity doc) {
+        Path tmp = null;
+        try (InputStream in = minio.download(doc.getObjectKey())) {
+            tmp = Files.createTempFile("rag-xlsx-", ".xlsx");
+            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+            List<String> warnings = new ArrayList<>();
+            List<RawPage> pages;
+            try (OPCPackage pkg = OPCPackage.open(tmp.toFile(), PackageAccess.READ)) {
+                pages = xlsxPages(pkg, warnings);
+            }
+            return new ParseOutcome(pages, warnings);
         } catch (Exception e) {
             throw new IllegalStateException("Excel 解析失败: " + e.getMessage(), e);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 临时文件清理失败不影响解析结果
+                }
+            }
         }
     }
 
@@ -299,88 +346,262 @@ public class ParseService {
      * 合并区域按 colspan/rowspan 展开，保证表头与数据行列对齐。
      */
     static List<RawPage> xlsxPages(byte[] bytes) throws Exception {
+        try (OPCPackage pkg = OPCPackage.open(new ByteArrayInputStream(bytes))) {
+            return xlsxPages(pkg, new ArrayList<>());
+        }
+    }
+
+    private static List<RawPage> xlsxPages(OPCPackage pkg, List<String> warnings) throws Exception {
+        XSSFReader reader = new XSSFReader(pkg);
+        StylesTable rawStyles = reader.getStylesTable();
+        StylesTable styles = rawStyles == null ? new StylesTable() : rawStyles;
+        SharedStrings strings = reader.getSharedStringsTable();
+        XSSFReader.SheetIterator sheets = (XSSFReader.SheetIterator) reader.getSheetsData();
         List<RawPage> pages = new ArrayList<>();
-        try (XSSFWorkbook workbook = new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
-            for (int s = 0; s < workbook.getNumberOfSheets(); s++) {
-                XSSFSheet sheet = workbook.getSheetAt(s);
-                List<List<TableModel.Cell>> grid = xlsxGrid(sheet);
-                if (grid.isEmpty()) {
-                    continue;
-                }
-                String sheetName = workbook.getSheetName(s);
-                String markdown = new TableModel(sheetName, s, grid).toMarkdown();
-                pages.add(new RawPage(s, "# " + (sheetName == null ? "Sheet" + s : sheetName)
-                        + "\n\n" + markdown));
+        int sheetIndex = 0;
+        while (sheets.hasNext()) {
+            SheetRender render;
+            String sheetName;
+            try (InputStream in = sheets.next()) {
+                sheetName = sheets.getSheetName();
+                SheetMeta meta = prescanSheet(sheets.getSheetPart());
+                render = renderSheet(in, styles, strings, meta, warnings);
+            }
+            if (!render.markdown().isBlank()) {
+                String title = sheetName == null || sheetName.isBlank() ? "Sheet" + sheetIndex : sheetName;
+                pages.add(new RawPage(sheetIndex, "# " + title + "\n\n" + render.markdown()));
+            }
+            sheetIndex++;
+            if (render.truncated()) {
+                break;
             }
         }
         return pages;
     }
 
-    /** 读取 Sheet 为单元格网格：预扫描合并区域，跳过被覆盖格子并在起点写入跨度。 */
-    private static List<List<TableModel.Cell>> xlsxGrid(XSSFSheet sheet) {
+    /**
+     * Sheet 预扫描：{@code dimension} 给出最大列数，{@code mergeCell} 给出合并跨度。
+     * 合并信息位于 sheetData 之后，无法在一次行事件流中拿到，故先做一遍轻量 StAX 扫描。
+     */
+    private static SheetMeta prescanSheet(PackagePart part) throws Exception {
+        XMLInputFactory factory = XMLInputFactory.newFactory();
+        factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        int maxCols = 0;
         Map<Long, CellRangeAddress> mergeStart = new HashMap<>();
         Set<Long> covered = new HashSet<>();
-        int maxCols = 0;
-        for (CellRangeAddress region : sheet.getMergedRegions()) {
-            mergeStart.put(cellKey(region.getFirstRow(), region.getFirstColumn()), region);
-            for (int r = region.getFirstRow(); r <= region.getLastRow(); r++) {
-                for (int c = region.getFirstColumn(); c <= region.getLastColumn(); c++) {
-                    if (r != region.getFirstRow() || c != region.getFirstColumn()) {
-                        covered.add(cellKey(r, c));
-                    }
-                }
-            }
-            maxCols = Math.max(maxCols, region.getLastColumn() + 1);
-        }
-        for (int r = 0; r <= sheet.getLastRowNum(); r++) {
-            XSSFRow row = sheet.getRow(r);
-            if (row != null && row.getLastCellNum() > 0) {
-                maxCols = Math.max(maxCols, row.getLastCellNum());
-            }
-        }
-        List<List<TableModel.Cell>> grid = new ArrayList<>();
-        for (int r = 0; r <= sheet.getLastRowNum(); r++) {
-            XSSFRow row = sheet.getRow(r);
-            List<TableModel.Cell> cells = new ArrayList<>();
-            for (int c = 0; c < maxCols; c++) {
-                long key = cellKey(r, c);
-                if (covered.contains(key)) {
+        try (InputStream in = part.getInputStream()) {
+            XMLStreamReader xml = factory.createXMLStreamReader(in);
+            while (xml.hasNext()) {
+                if (xml.next() != XMLStreamReader.START_ELEMENT) {
                     continue;
                 }
-                XSSFCell cell = row == null ? null : row.getCell(c);
-                CellRangeAddress region = mergeStart.get(key);
-                String text = xlsxCellText(cell);
-                if (region != null) {
-                    cells.add(new TableModel.Cell(text,
-                            region.getLastColumn() - region.getFirstColumn() + 1,
-                            region.getLastRow() - region.getFirstRow() + 1));
-                } else {
-                    cells.add(TableModel.Cell.of(text));
+                String name = xml.getLocalName();
+                if ("dimension".equals(name)) {
+                    String ref = xml.getAttributeValue(null, "ref");
+                    int colon = ref == null ? -1 : ref.indexOf(':');
+                    if (colon >= 0) {
+                        maxCols = Math.max(maxCols, columnIndex(ref.substring(colon + 1)) + 1);
+                    }
+                } else if ("mergeCell".equals(name) && mergeStart.size() < MAX_XLSX_MERGES) {
+                    String ref = xml.getAttributeValue(null, "ref");
+                    if (ref == null) {
+                        continue;
+                    }
+                    CellRangeAddress region = CellRangeAddress.valueOf(ref);
+                    long area = (long) (region.getLastRow() - region.getFirstRow() + 1)
+                            * (region.getLastColumn() - region.getFirstColumn() + 1);
+                    // 超大合并区域（如整列合并）不展开，按普通单元格处理，避免逐格登记占据大量内存
+                    if (area > MAX_XLSX_MERGE_AREA) {
+                        continue;
+                    }
+                    mergeStart.put(cellKey(region.getFirstRow(), region.getFirstColumn()), region);
+                    for (int r = region.getFirstRow(); r <= region.getLastRow(); r++) {
+                        for (int c = region.getFirstColumn(); c <= region.getLastColumn(); c++) {
+                            if (r != region.getFirstRow() || c != region.getFirstColumn()) {
+                                covered.add(cellKey(r, c));
+                            }
+                        }
+                    }
+                    maxCols = Math.max(maxCols, region.getLastColumn() + 1);
                 }
             }
-            if (cells.stream().anyMatch(c -> !c.text().isBlank())) {
-                grid.add(cells);
-            }
+            xml.close();
         }
-        return grid;
+        return new SheetMeta(Math.min(maxCols, MAX_XLSX_COLS), mergeStart, covered);
+    }
+
+    /** 行事件流 → Markdown；窗口命中或超限时中止解析，剩余内容不再读取。 */
+    private static SheetRender renderSheet(InputStream in, StylesTable styles, SharedStrings strings,
+                                           SheetMeta meta, List<String> warnings) throws Exception {
+        SheetRowsHandler handler = new SheetRowsHandler(meta, warnings);
+        XMLReader parser = SAXHelper.newXMLReader();
+        parser.setContentHandler(new XSSFSheetXMLHandler(styles, strings, handler, FORMATTER, true));
+        try {
+            parser.parse(new InputSource(in));
+        } catch (Exception e) {
+            if (!handler.truncated()) {
+                throw e;
+            }
+        } finally {
+            handler.finish();
+        }
+        return new SheetRender(handler.markdown(), handler.truncated());
     }
 
     private static long cellKey(int row, int col) {
         return ((long) row << 32) | (col & 0xffffffffL);
     }
 
-    /** 用 DataFormatter 保留日期/金额/编号的显示格式；公式单元格保持原值输出。 */
-    private static String xlsxCellText(XSSFCell cell) {
-        if (cell == null) {
-            return "";
-        }
-        try {
-            if (cell.getCellType() == CellType.FORMULA) {
-                return cell.toString();
+    /** 单元格引用（如 "AB12"）→ 0 起列号。 */
+    private static int columnIndex(String ref) {
+        int col = 0;
+        for (int i = 0; i < ref.length(); i++) {
+            char ch = ref.charAt(i);
+            if (ch >= 'A' && ch <= 'Z') {
+                col = col * 26 + (ch - 'A' + 1);
+            } else if (ch >= 'a' && ch <= 'z') {
+                col = col * 26 + (ch - 'a' + 1);
+            } else {
+                break;
             }
-            return FORMATTER.formatCellValue(cell);
-        } catch (Exception e) {
-            return cell.toString();
+        }
+        return col - 1;
+    }
+
+    /** Sheet 预扫描结果：最大列数 + 合并起点/被覆盖格子。 */
+    private record SheetMeta(int maxCols, Map<Long, CellRangeAddress> mergeStart, Set<Long> covered) {
+    }
+
+    /** 单个 Sheet 的渲染结果；truncated 表示因行数/字符上限提前中止。 */
+    private record SheetRender(String markdown, boolean truncated) {
+    }
+
+    /** 主动中止 SAX 解析的控制流异常（不对外抛出）。 */
+    private static final class StopStreaming extends RuntimeException {
+    }
+
+    /** 逐行累积单元格并分窗口渲染 Markdown，避免整张大表进堆。 */
+    private static final class SheetRowsHandler implements XSSFSheetXMLHandler.SheetContentsHandler {
+
+        private final SheetMeta meta;
+        private final List<String> warnings;
+        private final StringBuilder markdown = new StringBuilder();
+        private final List<List<TableModel.Cell>> window = new ArrayList<>();
+        private Map<Integer, String> rowCells = new HashMap<>();
+        private List<TableModel.Cell> header;
+        private int rows;
+        private boolean columnCapped;
+        private boolean truncated;
+
+        private SheetRowsHandler(SheetMeta meta, List<String> warnings) {
+            this.meta = meta;
+            this.warnings = warnings;
+        }
+
+        @Override
+        public void startRow(int rowNum) {
+            rowCells = new HashMap<>();
+        }
+
+        @Override
+        public void cell(String cellRef, String formattedValue, XSSFComment comment) {
+            if (cellRef == null) {
+                return;
+            }
+            rowCells.put(columnIndex(cellRef), formattedValue == null ? "" : formattedValue);
+        }
+
+        @Override
+        public void endRow(int rowNum) {
+            if (truncated || rowCells.isEmpty()) {
+                return;
+            }
+            List<TableModel.Cell> row = buildRow(rowNum);
+            rowCells = new HashMap<>();
+            if (row.stream().allMatch(c -> c.text().isBlank())) {
+                return;
+            }
+            rows++;
+            if (header == null) {
+                header = row;
+            }
+            window.add(row);
+            if (window.size() >= XLSX_WINDOW_ROWS) {
+                flushWindow();
+            }
+            if (rows >= MAX_XLSX_ROWS) {
+                stop("Excel 行数超过 " + MAX_XLSX_ROWS + " 行，已截断后续内容");
+            }
+            if (truncated) {
+                throw new StopStreaming();
+            }
+        }
+
+        /** 用预扫描的合并信息把当前行还原为"跳过被覆盖格 + 起点带跨度"的单元格序列。 */
+        private List<TableModel.Cell> buildRow(int rowNum) {
+            int lastCol = rowCells.keySet().stream().mapToInt(Integer::intValue).max().orElse(-1);
+            int limit = Math.min(lastCol + 1, meta.maxCols() > 0 ? meta.maxCols() : MAX_XLSX_COLS);
+            if (lastCol + 1 > limit && !columnCapped) {
+                columnCapped = true;
+                warnings.add("Excel 列数超过 " + limit + " 列，超出部分已忽略");
+            }
+            List<TableModel.Cell> row = new ArrayList<>();
+            for (int c = 0; c < limit; c++) {
+                long key = cellKey(rowNum, c);
+                if (meta.covered().contains(key)) {
+                    continue;
+                }
+                String text = rowCells.get(c);
+                CellRangeAddress region = meta.mergeStart().get(key);
+                if (region != null) {
+                    row.add(new TableModel.Cell(text,
+                            region.getLastColumn() - region.getFirstColumn() + 1,
+                            region.getLastRow() - region.getFirstRow() + 1));
+                } else {
+                    row.add(TableModel.Cell.of(text));
+                }
+            }
+            return row;
+        }
+
+        private void flushWindow() {
+            if (window.isEmpty()) {
+                return;
+            }
+            List<List<TableModel.Cell>> grid = new ArrayList<>(window.size() + 1);
+            // 非首个窗口重复表头，保证每个 Markdown 表格都有表头行
+            if (header != null && header != window.get(0)) {
+                grid.add(header);
+            }
+            grid.addAll(window);
+            markdown.append(new TableModel(null, 0, grid).toMarkdown()).append('\n');
+            window.clear();
+            if (markdown.length() >= MAX_XLSX_CHARS) {
+                stop("Excel 内容超过 " + MAX_XLSX_CHARS + " 字符，已截断后续内容");
+            }
+        }
+
+        private void stop(String message) {
+            if (truncated) {
+                return;
+            }
+            truncated = true;
+            warnings.add(message);
+        }
+
+        private void finish() {
+            if (!window.isEmpty()) {
+                flushWindow();
+            }
+        }
+
+        private String markdown() {
+            return markdown.toString();
+        }
+
+        private boolean truncated() {
+            return truncated;
         }
     }
 

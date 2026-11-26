@@ -15,8 +15,8 @@ import java.util.List;
 /**
  * 僵尸任务恢复：Worker 崩溃/消息丢失后，把长时间未更新的 PENDING/RUNNING 任务重置为 PENDING 并重新投递。
  *
- * <p>阈值需大于正常单文档处理时长（默认 60 分钟）；重投后仍由 {@code IngestConsumer.claimPending}
- * 条件领取保证同一任务不会被重复执行。
+ * <p>运行中任务由 {@code TaskHeartbeat} 定时刷新 updated_at，因此阈值只需明显大于心跳间隔
+ * （默认 15 分钟）；重投后仍由 {@code IngestConsumer.claimPending} 条件领取保证同一任务不会被重复执行。
  */
 @Slf4j
 @Component
@@ -27,7 +27,7 @@ public class StaleTaskRecovery {
     private final RetryPublisher retryPublisher;
     private final ObjectMapper objectMapper;
 
-    @Value("${rag.worker.stale-task-minutes:60}")
+    @Value("${rag.worker.stale-task-minutes:15}")
     private int staleMinutes;
 
     @Scheduled(fixedDelayString = "${rag.worker.recovery-interval-ms:60000}",

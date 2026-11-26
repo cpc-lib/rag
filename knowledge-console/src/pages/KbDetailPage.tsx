@@ -192,8 +192,10 @@ export default function KbDetailPage() {
       option.onError?.(new Error('不支持的文件类型'));
       return;
     }
-    if (file.size > 100 * 1024 * 1024) {
-      message.error('文件不能超过 100MB');
+    // 与后端一致：Excel 流式解析放宽到 200MB，图片 100MB，其余文档 50MB
+    const limitMb = ['.png', '.jpg', '.jpeg'].includes(ext) ? 100 : ext === '.xlsx' ? 200 : 50;
+    if (file.size > limitMb * 1024 * 1024) {
+      message.error(`文件不能超过 ${limitMb}MB`);
       option.onError?.(new Error('文件过大'));
       return;
     }
@@ -608,7 +610,7 @@ export default function KbDetailPage() {
           {kb?.description && <Typography.Text type="secondary">{kb.description}</Typography.Text>}
         </Space>
         <Space>
-          <Tooltip title="支持 txt / md / pdf / docx / xlsx / png / jpg / jpeg，单个文件 ≤ 100MB">
+          <Tooltip title="支持 txt / md / pdf / docx / xlsx / png / jpg / jpeg；xlsx ≤ 200MB，图片 ≤ 100MB，其余文档 ≤ 50MB">
             <Upload
               accept={ALLOWED_EXT.join(',')}
               showUploadList={false}

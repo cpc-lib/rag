@@ -48,6 +48,7 @@ public class IngestConsumer {
     private final RetryPublisher retryPublisher;
     private final TenantMqSemaphore semaphore;
     private final Executor ingestExecutor;
+    private final TaskHeartbeat taskHeartbeat;
 
     @Value("${rag.worker.max-retry:3}")
     private int maxRetry;
@@ -105,6 +106,7 @@ public class IngestConsumer {
                 log.info("任务已被其他消费者领取或状态已变化，跳过 task={}", msg.taskId());
                 return;
             }
+            taskHeartbeat.start(msg.taskId());
             processor.process(msg, task);
             task.setStatus("SUCCESS");
             taskMapper.updateById(task);
@@ -134,6 +136,7 @@ public class IngestConsumer {
         } catch (Exception e) {
             handleFailure(msg, task, e);
         } finally {
+            taskHeartbeat.stop(msg.taskId());
             semaphore.release(msg.tenantId());
         }
     }

@@ -424,6 +424,8 @@ public class DocumentAppService {
 
     /** 文档类最大 50MB：PDF/DOCX/XLSX POI DOM 解析 + PDFBox 全量加载在大文件下易 OOM。 */
     private static final long MAX_DOCUMENT_BYTES = 50L * 1024 * 1024;
+    /** Excel 最大 200MB：Worker 走流式解析（临时文件 + 逐行渲染），内存占用不再随文件大小线性增长。 */
+    private static final long MAX_EXCEL_BYTES = 200L * 1024 * 1024;
     /** 图片类（png/jpg/jpeg）Vision 切片通常几 MB，保守上限 100MB 供扫描页 OCR。 */
     private static final long MAX_IMAGE_BYTES = 100L * 1024 * 1024;
 
@@ -441,9 +443,10 @@ public class DocumentAppService {
 
     private void checkDocumentSize(long fileSize, String ext) {
         boolean isImage = "png".equals(ext) || "jpg".equals(ext) || "jpeg".equals(ext);
-        long limit = isImage ? MAX_IMAGE_BYTES : MAX_DOCUMENT_BYTES;
+        boolean isExcel = "xlsx".equals(ext);
+        String kind = isImage ? "图片" : isExcel ? "Excel" : "文档";
+        long limit = isImage ? MAX_IMAGE_BYTES : isExcel ? MAX_EXCEL_BYTES : MAX_DOCUMENT_BYTES;
         if (fileSize > limit) {
-            String kind = isImage ? "图片" : "文档";
             throw BizException.badRequest(
                     "%s类文件最大 %dMB（当前 %dMB），请拆分或压缩后上传".formatted(
                             kind, limit / 1024 / 1024, fileSize / 1024 / 1024));

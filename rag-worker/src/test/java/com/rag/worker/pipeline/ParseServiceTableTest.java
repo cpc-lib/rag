@@ -83,6 +83,32 @@ class ParseServiceTableTest {
     }
 
     @Test
+    void largeSheetIsRenderedInWindowsWithoutLosingRows() throws Exception {
+        byte[] bytes;
+        try (XSSFWorkbook workbook = new XSSFWorkbook()) {
+            XSSFSheet sheet = workbook.createSheet("大数据");
+            XSSFRow header = sheet.createRow(0);
+            header.createCell(0).setCellValue("编号");
+            header.createCell(1).setCellValue("值");
+            for (int r = 1; r <= 2500; r++) {
+                XSSFRow row = sheet.createRow(r);
+                row.createCell(0).setCellValue("r" + r);
+                row.createCell(1).setCellValue(r);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            workbook.write(out);
+            bytes = out.toByteArray();
+        }
+
+        String text = ParseService.xlsxPages(bytes).get(0).text();
+
+        assertTrue(text.contains("| r1 | 1 |"), text.substring(0, Math.min(200, text.length())));
+        assertTrue(text.contains("| r2500 | 2500 |"));
+        // 超过单窗口行数后分段渲染，每段重复表头保证 Markdown 表格合法
+        assertEquals(2, text.split(java.util.regex.Pattern.quote("| 编号 | 值 |"), -1).length - 1);
+    }
+
+    @Test
     void htmlTableHonorsColspan() throws Exception {
         String html = "<html><body><table>"
                 + "<tr><th colspan=\"2\">合计</th></tr>"
