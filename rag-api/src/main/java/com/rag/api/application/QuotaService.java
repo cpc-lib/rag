@@ -9,12 +9,14 @@ import com.rag.api.infrastructure.persistence.mapper.TenantMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -34,6 +36,17 @@ public class QuotaService {
     private final com.rag.api.infrastructure.storage.ObjectStorage minioStorage;
     private final com.rag.api.infrastructure.persistence.mapper.LibraryFileMapper libraryFileMapper;
     private final StringRedisTemplate redis;
+
+    /** 原子"校验+预留"：并发上传共用同一计数 key 时，避免都读到旧值后一起超配额。 */
+    private static final DefaultRedisScript<Long> RESERVE_SCRIPT = new DefaultRedisScript<>(
+            "local cur = tonumber(redis.call('GET', KEYS[1]) or '0')"
+                    + " local add = tonumber(ARGV[1])"
+                    + " local quota = tonumber(ARGV[2])"
+                    + " if cur + add > quota then return -1 end"
+                    + " redis.call('INCRBY', KEYS[1], add)"
+                    + " redis.call('EXPIRE', KEYS[1], ARGV[3])"
+                    + " return cur + add",
+            Long.class);
 
     public Map<String, Object> usage(String tenantId) {
         TenantEntity tenant = tenantMapper.selectById(tenantId);
@@ -90,22 +103,32 @@ public class QuotaService {
         if (tenant == null) {
             throw BizException.notFound("租户不存在");
         }
-        long used = storageUsedBytes(tenantId) + addBytes;
-        if (used > tenant.getMaxStorageMb() * 1024L * 1024L) {
-            throw new BizException(ErrorCode.QUOTA_EXCEEDED,
-                    "存储配额超限（%dMB/%dMB），请联系平台管理员调整".formatted(
-                            used / 1024 / 1024, tenant.getMaxStorageMb()));
-        }
-        // 本次上传的增量同步进缓存，避免 10 分钟窗口内连续上传绕开配额
+        long quotaBytes = tenant.getMaxStorageMb() * 1024L * 1024L;
         String cacheKey = STORAGE_CACHE_PREFIX + tenantId;
+        // 确保缓存已建立（miss 时回源对象存储并写入），后续在一个 Lua 脚本里完成校验与累加
+        long used = storageUsedBytes(tenantId);
         try {
-            if (Boolean.TRUE.equals(redis.hasKey(cacheKey))) {
-                redis.opsForValue().increment(cacheKey, addBytes);
-                redis.expire(cacheKey, STORAGE_CACHE_TTL);
+            Long reserved = redis.execute(RESERVE_SCRIPT, List.of(cacheKey),
+                    String.valueOf(addBytes), String.valueOf(quotaBytes),
+                    String.valueOf(STORAGE_CACHE_TTL.toSeconds()));
+            if (reserved != null && reserved < 0) {
+                throw quotaExceeded(used + addBytes, tenant.getMaxStorageMb());
             }
+            return;
+        } catch (BizException e) {
+            throw e;
         } catch (Exception e) {
-            log.warn("更新存储用量缓存失败: {}", e.getMessage());
+            log.warn("存储配额原子校验失败，退化为非原子校验: {}", e.getMessage());
         }
+        if (used + addBytes > quotaBytes) {
+            throw quotaExceeded(used + addBytes, tenant.getMaxStorageMb());
+        }
+    }
+
+    private BizException quotaExceeded(long usedBytes, long maxMb) {
+        return new BizException(ErrorCode.QUOTA_EXCEEDED,
+                "存储配额超限（%dMB/%dMB），请联系平台管理员调整".formatted(
+                        usedBytes / 1024 / 1024, maxMb));
     }
 
     public void checkTokenQuota(String tenantId, int estimatedPromptTokens) {

@@ -8,6 +8,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.InputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -469,7 +470,7 @@ public class MediaTranscodeService {
         cmd.addAll(List.of(args));
         cmd.add(input);
         Process p = new ProcessBuilder(cmd).redirectErrorStream(false).start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        String out = new String(p.getInputStream().readNBytes(64 * 1024), StandardCharsets.UTF_8);
         if (!p.waitFor(60, TimeUnit.SECONDS) || p.exitValue() != 0) {
             throw new IllegalStateException("ffprobe 执行失败");
         }
@@ -566,10 +567,13 @@ public class MediaTranscodeService {
 
     /** 读取 ffmpeg 日志尾部（约 2KB），失败原因随异常抛出可见。 */
     private String tailLog(Path logFile) {
-        try {
-            byte[] bytes = Files.readAllBytes(logFile);
-            int from = Math.max(0, bytes.length - 2048);
-            return new String(bytes, from, bytes.length - from, StandardCharsets.UTF_8).trim();
+        try (RandomAccessFile raf = new RandomAccessFile(logFile.toFile(), "r")) {
+            long length = raf.length();
+            int size = (int) Math.min(length, 2048);
+            byte[] bytes = new byte[size];
+            raf.seek(length - size);
+            raf.readFully(bytes);
+            return new String(bytes, StandardCharsets.UTF_8).trim();
         } catch (Exception e) {
             return "(读取日志失败: " + e.getMessage() + ")";
         }

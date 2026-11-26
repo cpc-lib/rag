@@ -1052,13 +1052,13 @@ public class ParseService {
     /** 小于该尺寸（显示尺寸 pt 或像素）的图片多为图标/线条，不进入 OCR/Vision。 */
     private static final int MIN_IMAGE_SIDE = 80;
     /** 单文档最多抽取的内嵌位图数（图片切片素材，独立上限）。 */
-    private static final int MAX_IMAGE_ASSETS = 200;
+    private static final int MAX_IMAGE_ASSETS = 50;
     /** 单页矢量绘制操作数达到该值视为图形密集页（架构图/流程图）。 */
     private static final int VECTOR_OP_THRESHOLD = 40;
     /** 图形密集页的文字量上限：超过说明主要是正文/表格，整页截图会与文本切片重复。 */
     private static final int PAGE_SNAPSHOT_MAX_TEXT = 800;
     /** 单文档最多渲染的整页截图数（矢量图兜底，Vision 成本控制）。 */
-    private static final int MAX_PAGE_SNAPSHOTS = 20;
+    private static final int MAX_PAGE_SNAPSHOTS = 10;
 
     private final PdfLayoutExtractor pdfLayoutExtractor = new PdfLayoutExtractor();
 
