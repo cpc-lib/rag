@@ -4,6 +4,7 @@ import com.rag.worker.infrastructure.storage.ObjectStorage;
 import com.rag.worker.pipeline.ParseService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.pdfbox.io.MemoryUsageSetting;
 import org.apache.pdfbox.pdmodel.PDDocument;
 import org.apache.pdfbox.text.PDFTextStripper;
 import org.springframework.stereotype.Component;
@@ -40,12 +41,10 @@ public class PdfLayoutStrategy implements ChunkStrategy {
             return fallback(ctx);
         }
         try {
-            byte[] bytes;
-            try (var in = minioStorage.download(ctx.objectKey())) {
-                bytes = in.readAllBytes();
-            }
             List<String> pageTexts = new ArrayList<>();
-            try (PDDocument pdf = PDDocument.load(bytes)) {
+            try (var in = minioStorage.download(ctx.objectKey());
+                 PDDocument pdf = PDDocument.load(in,
+                         MemoryUsageSetting.setupMixed(32L * 1024 * 1024))) {
                 PDFTextStripper stripper = new PDFTextStripper();
                 stripper.setSortByPosition(true);
                 for (int i = 1; i <= pdf.getNumberOfPages(); i++) {

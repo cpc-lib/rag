@@ -2,6 +2,7 @@ package com.rag.api.interfaces;
 
 import com.rag.api.application.ChatOrchestrator;
 import com.rag.api.application.UserManageService;
+import com.rag.api.common.BizException;
 import com.rag.api.common.ErrorCode;
 import com.rag.api.common.TenantContext;
 import com.rag.api.interfaces.dto.Dtos;
@@ -20,6 +21,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -51,7 +53,7 @@ public class ChatController {
                 t.setDaemon(true);
                 return t;
             },
-            new ThreadPoolExecutor.CallerRunsPolicy());
+            new ThreadPoolExecutor.AbortPolicy());
 
     private static final AtomicInteger COUNTER = new AtomicInteger();
 
@@ -78,18 +80,24 @@ public class ChatController {
         });
         emitter.onError(e -> release.run());
 
-        chatExecutor.execute(() -> {
-            TenantContext.set(session);
-            try {
-                orchestrator.stream(session, req.kbId(), req.question(), req.promptId(),
-                        req.sessionId(), emitter);
-            } catch (Exception e) {
-                log.error("问答编排异常", e);
-                emitter.complete();
-            } finally {
-                TenantContext.clear();
-            }
-        });
+        try {
+            chatExecutor.execute(() -> {
+                TenantContext.set(session);
+                try {
+                    orchestrator.stream(session, req.kbId(), req.question(), req.promptId(),
+                            req.sessionId(), emitter);
+                } catch (Exception e) {
+                    log.error("问答编排异常", e);
+                    emitter.complete();
+                } finally {
+                    TenantContext.clear();
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            // 线程池拒绝：不能占用 Tomcat 请求线程同步跑完整个 SSE，直接回错误并归还连接额度
+            release.run();
+            emitter.completeWithError(new BizException(ErrorCode.SSE_LIMIT, "问答并发已满，请稍后重试"));
+        }
         return emitter;
     }
 }

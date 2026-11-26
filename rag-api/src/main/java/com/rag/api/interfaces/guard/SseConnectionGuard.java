@@ -15,6 +15,12 @@ import java.util.List;
 public class SseConnectionGuard {
 
     private static final String KEY_PREFIX = "rag:sse:conn:";
+    /** 计数 TTL：活跃连接每次 acquire 都会续期，避免 key 中途过期导致限流被清零。 */
+    private static final long TTL_SECONDS = 600L;
+    /** 计数原子自增并续期：INCR 与 EXPIRE 必须同一脚本，否则中途失败会留下无 TTL 的永久计数。 */
+    private static final DefaultRedisScript<Long> ACQUIRE_SCRIPT = new DefaultRedisScript<>(
+            "local v = redis.call('INCR', KEYS[1]); redis.call('EXPIRE', KEYS[1], ARGV[1]); return v",
+            Long.class);
     private static final DefaultRedisScript<Long> RELEASE_SCRIPT = new DefaultRedisScript<>(
             "local v = redis.call('DECR', KEYS[1]); if v < 0 then redis.call('SET', KEYS[1], 0); return 0 end; return v",
             Long.class);
@@ -27,9 +33,7 @@ public class SseConnectionGuard {
 
     public void acquire(String tenantId, int maxConnections) {
         String key = KEY_PREFIX + tenantId;
-        Long count = redis.opsForValue().increment(key);
-        // 每次拿连接都续期：只要有活跃连接，计数 key 就不能中途过期（否则限流被清零）
-        redis.expire(key, java.time.Duration.ofMinutes(10));
+        Long count = redis.execute(ACQUIRE_SCRIPT, List.of(key), String.valueOf(TTL_SECONDS));
         if (count != null && count > maxConnections) {
             release(tenantId);
             throw new BizException(ErrorCode.SSE_LIMIT,
