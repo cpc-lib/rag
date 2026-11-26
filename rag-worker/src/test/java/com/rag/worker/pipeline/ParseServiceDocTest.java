@@ -15,10 +15,10 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
 /**
- * 真实 Word 97-2003 样本回归（样本取自 Apache POI test-data，Apache-2.0）：
+ * 真实 Word 97-2003 样本回归：
  * <ul>
- *   <li>{@code innertable.doc}：外层 4 列表格，某个单元格内嵌 2×2 表格；</li>
- *   <li>{@code table-merges.doc}：含横向合并产生的空单元格。</li>
+ *   <li>{@code innertable.doc}、{@code table-merges.doc}、{@code simple-table.doc}：取自 Apache POI test-data（Apache-2.0）；</li>
+ *   <li>{@code adjacent-tables.doc}：由 POI 生成 docx 后用 LibreOffice 另存为 Word 97 格式（本仓库自有内容）。</li>
  * </ul>
  */
 class ParseServiceDocTest {
