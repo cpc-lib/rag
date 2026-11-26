@@ -590,7 +590,6 @@ public class ParseService {
     /** .doc 正文：按段落表格层级重建表格，嵌套表用 POI Table 模型递归解析，其余段落按纯文本输出。 */
     private static void docBodyMarkdown(Range range, StringBuilder out, List<String> warnings) {
         HwpfTable outer = null;
-        Paragraph previous = null;
         int previousLevel = 0;
         int paragraphs = range.numParagraphs();
         for (int i = 0; i < paragraphs; i++) {
@@ -620,13 +619,7 @@ public class ParseService {
                     }
                 }
             } else {
-                // 外层表：\u0007 只标记单元格结束，不区分"表结束"，故用 getTable 探测表首段来判断相邻表
-                boolean startsNewTable = previous != null && previous.isTableRowEnd()
-                        && hwpfTableQuietly(range, paragraph) != null;
-                if (outer == null || startsNewTable) {
-                    if (outer != null) {
-                        closeHwpfTable(outer, out);
-                    }
+                if (outer == null) {
                     outer = new HwpfTable();
                 }
                 String text = cleanDocText(raw);
@@ -642,7 +635,6 @@ public class ParseService {
                     outer.appendToCell(text);
                 }
             }
-            previous = paragraph;
             previousLevel = level;
             if (out.length() > MAX_DOC_CHARS) {
                 warnings.add("Word 内容超过 " + MAX_DOC_CHARS + " 字符，已截断后续内容");
@@ -668,7 +660,7 @@ public class ParseService {
      * 嵌套表整体渲染：Table API 已按行结束符划分单元格，多段落单元格会合并为一个格子；
      * 单元格内更深层的表（level 更大）递归渲染，并从单元格文本中剥离，避免内容重复。
      */
-    private static String hwpfTableMarkdown(Range range, Table table, int level) {
+    static String hwpfTableMarkdown(Range range, Table table, int level) {
         List<List<TableModel.Cell>> grid = new ArrayList<>();
         List<String> deeperTables = new ArrayList<>();
         for (int r = 0; r < table.numRows(); r++) {

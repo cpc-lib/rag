@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayInputStream;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -54,6 +55,16 @@ class ParseServiceDocTest {
         assertTrue(text.contains("This text is below the table."), text);
         // 段落顺序：正文 → 表格 → 正文
         assertTrue(text.indexOf("| Cell 1,1 |") < text.indexOf("This text is below the table."), text);
+    }
+
+    @Test
+    void adjacentTablesMergeIntoOneWithoutLosingRows() throws Exception {
+        String text = parse("adjacent-tables.doc");
+
+        // .doc 二进制不区分"两张相邻表"和"一张两行表"，这里固化为合并但内容不丢
+        assertTrue(text.contains("| T1A | T1B |"), text);
+        assertTrue(text.contains("| T2A | T2B |"), text);
+        assertEquals(1, text.split("\\| --- \\| --- \\|", -1).length - 1, text);
     }
 
     private String parse(String resource) throws Exception {
