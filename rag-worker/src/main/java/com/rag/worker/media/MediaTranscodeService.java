@@ -540,9 +540,13 @@ public class MediaTranscodeService {
         pb.directory(processDir.toFile());
         pb.redirectError(logFile.toFile());
         Process process = pb.start();
-        List<Process> registered = runningProcesses.computeIfAbsent(entity.getId(),
-                k -> java.util.Collections.synchronizedList(new ArrayList<>()));
-        registered.add(process);
+        // 登记必须与注销同为原子 compute：并行分段时若某段先结束就按 key 移除整体映射，
+        // 其余仍在跑的进程会失去登记，用户停止时无法强杀
+        runningProcesses.compute(entity.getId(), (k, list) -> {
+            List<Process> l = list == null ? new java.util.concurrent.CopyOnWriteArrayList<>() : list;
+            l.add(process);
+            return l;
+        });
         try {
             Thread reader = new Thread(() -> reportProgress(process, durationSec, progressBase, progressSpan, onPct));
             reader.setDaemon(true);
@@ -560,8 +564,10 @@ public class MediaTranscodeService {
                         + "，日志尾部: " + tailLog(logFile));
             }
         } finally {
-            registered.remove(process);
-            runningProcesses.remove(entity.getId(), registered);
+            runningProcesses.computeIfPresent(entity.getId(), (k, list) -> {
+                list.remove(process);
+                return list.isEmpty() ? null : list;
+            });
         }
     }
 

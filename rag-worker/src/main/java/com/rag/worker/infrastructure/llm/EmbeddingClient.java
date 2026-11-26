@@ -110,8 +110,14 @@ public class EmbeddingClient {
             }));
         }
         List<float[]> result = new ArrayList<>(texts.size());
-        for (java.util.concurrent.CompletableFuture<List<float[]>> f : futures) {
-            result.addAll(f.join());
+        try {
+            for (java.util.concurrent.CompletableFuture<List<float[]>> f : futures) {
+                result.addAll(f.join());
+            }
+        } catch (RuntimeException e) {
+            // 单批失败立即抛出：取消其余批次（未开始的不会再执行），避免继续占用线程与请求配额
+            futures.forEach(f -> f.cancel(true));
+            throw e;
         }
         return result;
     }

@@ -3,6 +3,7 @@ package com.rag.worker.mq;
 import com.rag.api.infrastructure.persistence.entity.TenantEntity;
 import com.rag.api.infrastructure.persistence.mapper.TenantMapper;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Component;
@@ -18,12 +19,17 @@ import java.util.List;
 public class TenantMqSemaphore {
 
     private static final String KEY_PREFIX = "rag:mq:conc:";
+    /** 计数归零即删除 key，避免 key 过期后 release 写出无 TTL 的常驻 0 值。 */
     private static final DefaultRedisScript<Long> RELEASE_SCRIPT = new DefaultRedisScript<>(
-            "local v = redis.call('DECR', KEYS[1]); if v < 0 then redis.call('SET', KEYS[1], 0); return 0 end; return v",
+            "local v = redis.call('DECR', KEYS[1]); if v <= 0 then redis.call('DEL', KEYS[1]) return 0 end; return v",
             Long.class);
 
     private final StringRedisTemplate redis;
     private final TenantMapper tenantMapper;
+
+    /** 计数 key TTL：需覆盖单任务最长执行时长，否则长任务期间额度被清零会放超额并发。 */
+    @Value("${rag.worker.mq-concurrency-ttl-minutes:180}")
+    private long ttlMinutes;
 
     public boolean tryAcquire(String tenantId) {
         int limit = 4;
@@ -34,7 +40,7 @@ public class TenantMqSemaphore {
         String key = KEY_PREFIX + tenantId;
         Long count = redis.opsForValue().increment(key);
         if (count != null && count == 1) {
-            redis.expire(key, Duration.ofMinutes(10));
+            redis.expire(key, Duration.ofMinutes(Math.max(1, ttlMinutes)));
         }
         if (count != null && count > limit) {
             release(tenantId);
