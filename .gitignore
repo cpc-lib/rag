@@ -13,6 +13,8 @@ tsconfig.tsbuildinfo
 
 # ---- 本地临时脚本与文件 ----
 tmp_*/
+# Word/Excel 打开文件时生成的临时锁文件（~$xxx.doc）
+~$*
 
 # ---- 本地环境配置（含密钥，勿提交；模板见 .env.example） ----
 .env
