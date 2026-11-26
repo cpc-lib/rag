@@ -83,7 +83,12 @@ public class DocProgressWsHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus status) {
-        subscribers.values().forEach(set -> set.remove(session));
+        subscribers.entrySet().removeIf(entry -> {
+            Set<WebSocketSession> set = entry.getValue();
+            set.remove(session);
+            // 集合清空后移除 key，避免每个被订阅过的 docId 残留空集合
+            return set.isEmpty();
+        });
     }
 
     /** 推送进度事件（由 Redis 监听线程调用），payload 原样转发。 */
