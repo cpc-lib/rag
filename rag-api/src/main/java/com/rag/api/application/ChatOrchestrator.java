@@ -19,6 +19,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
+import reactor.core.scheduler.Schedulers;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -154,6 +155,15 @@ public class ChatOrchestrator {
                     "promptTokens", promptTokens.get(), "completionTokens", completionTokens.get())));
             persist(session, sid, kbId, question, answer.toString(), citations, (int) usage);
             emitter.complete();
+        } catch (ClientDisconnectedException e) {
+            // 客户端已断开：不再尝试推送，保留已生成的部分答案
+            log.info("客户端已断开，终止上游生成 tenant={} kb={}", session.tenantId(), kbId);
+            persist(session, sid, kbId, question, answer.toString(), citations, 0);
+            try {
+                emitter.complete();
+            } catch (Exception ignored) {
+                // 连接已失效，无需再完成
+            }
         } catch (BizException e) {
             log.warn("问答中断 tenant={} kb={}: {}", session.tenantId(), kbId, e.getMessage());
             safeSendError(emitter, e.getErrorCode().name(), e.getMessage());
@@ -352,10 +362,12 @@ public class ChatOrchestrator {
         boolean[] hasUsage = {false};
         llmClient.chatStream(cfg.getBaseUrl(), cfg.getApiKey(), cfg.getModel(),
                         messages, params, tools, toolChoice, timeoutSeconds)
+                // 推送是 Servlet 同步写，不能占用 Reactor Netty 事件循环线程
+                .publishOn(Schedulers.boundedElastic())
                 .doOnNext(delta -> {
                     if (delta.content() != null && !delta.content().isEmpty()) {
                         answer.append(delta.content());
-                        send(emitter, "message", Map.of("delta", delta.content()));
+                        sendDelta(emitter, "message", Map.of("delta", delta.content()));
                     }
                     if (delta.promptTokens() != null) {
                         lastUsage[0] = delta.promptTokens();
@@ -467,6 +479,26 @@ public class ChatOrchestrator {
         } catch (Exception e) {
             throw new BizException(com.rag.api.common.ErrorCode.INTERNAL, "SSE 推送失败: " + e.getMessage());
         }
+    }
+
+    /**
+     * 流式增量推送：客户端断开时抛 {@link ClientDisconnectedException}，
+     * 让 blockLast 立即失败并取消上游 LLM 请求，避免断连后继续消耗 token 与线程。
+     */
+    private void sendDelta(SseEmitter emitter, String event, Object data) {
+        try {
+            emitter.send(SseEmitter.event().name(event)
+                    .data(objectMapper.writeValueAsString(data),
+                            org.springframework.http.MediaType.APPLICATION_JSON));
+        } catch (IllegalStateException e) {
+            throw new ClientDisconnectedException();
+        } catch (Exception e) {
+            throw new BizException(com.rag.api.common.ErrorCode.INTERNAL, "SSE 推送失败: " + e.getMessage());
+        }
+    }
+
+    /** 客户端连接已断开（SSE 写失败），用于中断上游流式生成。 */
+    private static class ClientDisconnectedException extends RuntimeException {
     }
 
     private void safeSendError(SseEmitter emitter, String code, String message) {
