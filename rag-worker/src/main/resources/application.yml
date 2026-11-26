@@ -3,6 +3,11 @@ spring:
     name: rag-worker
   main:
     web-application-type: none
+  task:
+    scheduling:
+      pool:
+        # 心跳/僵尸恢复/索引巡检共用调度线程，巡检单轮最长 5 分钟，必须 >1 避免相互阻塞
+        size: ${RAG_SCHEDULING_POOL_SIZE:2}
   datasource:
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DB:rag}?serverTimezone=Asia/Shanghai&useUnicode=true&characterEncoding=UTF-8&useSSL=false&allowPublicKeyRetrieval=true
     username: ${MYSQL_USER:root}

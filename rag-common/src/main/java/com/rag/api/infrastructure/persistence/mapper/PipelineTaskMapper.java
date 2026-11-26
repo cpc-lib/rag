@@ -24,6 +24,13 @@ public interface PipelineTaskMapper {
     /** 任务心跳（按任务 ID）：由运行中任务注册表定时刷新，单阶段耗时长时也能持续保活。 */
     int touchRunningById(@Param("id") Long id);
 
+    /**
+     * 僵尸任务重置（CAS）：仅当任务仍是扫描时的状态、且 updated_at 仍早于阈值时才置回 PENDING。
+     * 返回 1 才允许重投，避免把扫描后刚被领取或刚恢复心跳的任务误判重投。
+     */
+    int resetStaleToPending(@Param("id") Long id, @Param("status") String status,
+                            @Param("minutes") int minutes);
+
     int insert(PipelineTaskEntity entity);
 
     int updateById(PipelineTaskEntity entity);

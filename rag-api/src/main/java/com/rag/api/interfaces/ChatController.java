@@ -23,6 +23,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -63,7 +64,13 @@ public class ChatController {
         sseGuard.acquire(session.tenantId(), maxConn);
 
         SseEmitter emitter = new SseEmitter(sseTimeoutSeconds * 1000L);
-        Runnable release = () -> sseGuard.release(session.tenantId());
+        // onTimeout → complete 会再次触发 onCompletion，必须保证每个连接只释放一次
+        AtomicBoolean released = new AtomicBoolean();
+        Runnable release = () -> {
+            if (released.compareAndSet(false, true)) {
+                sseGuard.release(session.tenantId());
+            }
+        };
         emitter.onCompletion(release);
         emitter.onTimeout(() -> {
             release.run();

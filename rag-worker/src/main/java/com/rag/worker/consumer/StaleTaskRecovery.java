@@ -51,9 +51,12 @@ public class StaleTaskRecovery {
                 continue;
             }
             String before = task.getStatus();
-            task.setStatus("PENDING");
             try {
-                taskMapper.updateById(task);
+                // 条件重置：扫描到更新之间若任务已被领取或心跳已恢复，影响行数为 0，跳过重投
+                if (taskMapper.resetStaleToPending(task.getId(), before, staleMinutes) != 1) {
+                    log.info("僵尸任务在扫描后已恢复，跳过重投 task={} 原状态={}", task.getId(), before);
+                    continue;
+                }
                 retryPublisher.publishRetry(msg, 0);
                 log.warn("僵尸任务已重置并重投 task={} 原状态={} doc={}",
                         task.getId(), before, task.getDocumentId());
