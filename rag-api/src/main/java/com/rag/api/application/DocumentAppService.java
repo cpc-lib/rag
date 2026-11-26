@@ -422,10 +422,12 @@ public class DocumentAppService {
         log.info("文档已删除 doc={} kb={}", doc.getId(), kb.getId());
     }
 
-    /** 文档类最大 50MB：PDF/DOCX/XLSX POI DOM 解析 + PDFBox 全量加载在大文件下易 OOM。 */
+    /** 文档类最大 50MB：PDF/DOC/POI DOM 解析在大文件下易 OOM。 */
     private static final long MAX_DOCUMENT_BYTES = 50L * 1024 * 1024;
     /** Excel 最大 200MB：Worker 走流式解析（临时文件 + 逐行渲染），内存占用不再随文件大小线性增长。 */
     private static final long MAX_EXCEL_BYTES = 200L * 1024 * 1024;
+    /** Word(.docx) 最大 200MB：Worker 同样走流式解析（StAX 逐段落/表格），不构建全量对象树。 */
+    private static final long MAX_WORD_BYTES = 200L * 1024 * 1024;
     /** 图片类（png/jpg/jpeg）Vision 切片通常几 MB，保守上限 100MB 供扫描页 OCR。 */
     private static final long MAX_IMAGE_BYTES = 100L * 1024 * 1024;
 
@@ -444,8 +446,12 @@ public class DocumentAppService {
     private void checkDocumentSize(long fileSize, String ext) {
         boolean isImage = "png".equals(ext) || "jpg".equals(ext) || "jpeg".equals(ext);
         boolean isExcel = "xlsx".equals(ext);
-        String kind = isImage ? "图片" : isExcel ? "Excel" : "文档";
-        long limit = isImage ? MAX_IMAGE_BYTES : isExcel ? MAX_EXCEL_BYTES : MAX_DOCUMENT_BYTES;
+        boolean isWord = "docx".equals(ext);
+        String kind = isImage ? "图片" : isExcel ? "Excel" : isWord ? "Word" : "文档";
+        long limit = isImage ? MAX_IMAGE_BYTES
+                : isExcel ? MAX_EXCEL_BYTES
+                : isWord ? MAX_WORD_BYTES
+                : MAX_DOCUMENT_BYTES;
         if (fileSize > limit) {
             throw BizException.badRequest(
                     "%s类文件最大 %dMB（当前 %dMB），请拆分或压缩后上传".formatted(

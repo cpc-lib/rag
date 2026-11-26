@@ -31,11 +31,6 @@ import org.apache.poi.xssf.eventusermodel.XSSFSheetXMLHandler;
 import org.apache.poi.xssf.model.SharedStrings;
 import org.apache.poi.xssf.model.StylesTable;
 import org.apache.poi.xssf.usermodel.XSSFComment;
-import org.apache.poi.xwpf.usermodel.XWPFDocument;
-import org.apache.poi.xwpf.usermodel.XWPFParagraph;
-import org.apache.poi.xwpf.usermodel.XWPFTable;
-import org.apache.poi.xwpf.usermodel.XWPFTableCell;
-import org.apache.poi.xwpf.usermodel.XWPFTableRow;
 import org.springframework.stereotype.Service;
 import org.xml.sax.InputSource;
 import org.xml.sax.XMLReader;
@@ -61,6 +56,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /**
  * 多格式解析（spec 4.1）：MD/TXT/CSV/JSON/常见代码文件直读；DOCX/XLSX 用 POI；
@@ -101,6 +97,12 @@ public class ParseService {
 
     /** Excel 单元格显示格式化（日期/金额/编号按单元格格式输出，避免变成浮点串）。 */
     private static final DataFormatter FORMATTER = new DataFormatter();
+    /** WordprocessingML 命名空间：只处理该命名空间的元素，跳过绘图/数学等无关节点。 */
+    private static final String W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+    /** Word 标题样式识别：heading 1 / 标题 1。 */
+    private static final Pattern HEADING_PATTERN = Pattern.compile("(?i)(?:heading|标题)\\s*(\\d)");
+    /** Word 单文档最大提取字符数，超出截断并告警。 */
+    private static final int MAX_DOCX_CHARS = 8_000_000;
     /** Excel 流式渲染窗口：每积累这么多行就渲染并释放，堆占用只与窗口大小相关。 */
     private static final int XLSX_WINDOW_ROWS = 2000;
     /** 单文档最多扫描的 Excel 行数，超出截断并告警。 */
@@ -134,9 +136,12 @@ public class ParseService {
 
     public ParseOutcome parse(DocumentEntity doc, ModelEntity vision) {
         String ext = extOf(doc.getFileName());
-        // Excel 走流式：先落临时文件再逐 Sheet 事件解析，避免整包 byte[] 与 POI 对象树同时驻留堆内存
+        // Excel/Word 走流式：先落临时文件再逐 Sheet / 逐段落事件解析，避免整包 byte[] 与 POI 对象树同时驻留堆内存
         if ("xlsx".equals(ext)) {
             return parseXlsx(doc);
+        }
+        if ("docx".equals(ext)) {
+            return parseDocx(doc);
         }
         byte[] bytes;
         try (var in = minio.download(doc.getObjectKey())) {
@@ -146,7 +151,6 @@ public class ParseService {
         }
         return switch (ext) {
             case "csv" -> parseCsv(bytes);
-            case "docx" -> parseDocx(bytes);
             case "pdf" -> parsePdf(doc, vision, bytes);
             case "html", "htm" -> parseHtml(bytes);
             case "png", "jpg", "jpeg" -> parseImage(doc, vision, bytes, ext);
@@ -235,82 +239,284 @@ public class ParseService {
         return rows;
     }
 
-    private ParseOutcome parseDocx(byte[] bytes) {
-        List<RawPage> pages = new ArrayList<>();
-        StringBuilder sb = new StringBuilder();
-        try (XWPFDocument document = new XWPFDocument(new ByteArrayInputStream(bytes))) {
-            for (var element : document.getBodyElements()) {
-                if (element instanceof XWPFParagraph p) {
-                    String text = p.getText();
-                    if (text == null || text.isBlank()) {
-                        continue;
-                    }
-                    Integer level = headingLevel(document, p);
-                    if (level != null) {
-                        sb.append("#".repeat(Math.max(1, Math.min(level, 6))))
-                                .append(' ').append(text.strip()).append('\n');
-                    } else {
-                        sb.append(text.strip()).append('\n');
-                    }
-                } else if (element instanceof org.apache.poi.xwpf.usermodel.XWPFTable table) {
-                    sb.append(docxTableToMarkdown(table));
-                }
+    /**
+     * Word 流式解析：对象存储 → 临时文件 → StAX 逐段落/表格解析 word/document.xml，
+     * 只保留提取出的 Markdown 文本，不再构建 XWPFDocument 全量对象树。
+     */
+    private ParseOutcome parseDocx(DocumentEntity doc) {
+        Path tmp = null;
+        try (InputStream in = minio.download(doc.getObjectKey())) {
+            tmp = Files.createTempFile("rag-docx-", ".docx");
+            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+            List<String> warnings = new ArrayList<>();
+            String markdown;
+            try (OPCPackage pkg = OPCPackage.open(tmp.toFile(), PackageAccess.READ)) {
+                markdown = docxBodyMarkdown(pkg, docxStyleNames(pkg), warnings);
             }
+            List<RawPage> pages = new ArrayList<>();
+            pages.add(new RawPage(0, markdown));
+            return new ParseOutcome(pages, warnings);
         } catch (Exception e) {
             throw new IllegalStateException("Word 解析失败: " + e.getMessage(), e);
+        } finally {
+            if (tmp != null) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 临时文件清理失败不影响解析结果
+                }
+            }
         }
-        pages.add(new RawPage(0, sb.toString()));
-        return new ParseOutcome(pages, new ArrayList<>());
+    }
+
+    /** 样式表：styleId → 样式名，用于识别 heading N / 标题 N 标题层级。 */
+    private static Map<String, String> docxStyleNames(OPCPackage pkg) throws Exception {
+        Map<String, String> names = new HashMap<>();
+        PackagePart part = docxPart(pkg, "/word/styles.xml");
+        if (part == null) {
+            return names;
+        }
+        try (InputStream in = part.getInputStream()) {
+            XMLStreamReader xml = wmlReader(in);
+            String id = null;
+            while (xml.hasNext()) {
+                if (xml.next() != XMLStreamReader.START_ELEMENT || !W_NS.equals(xml.getNamespaceURI())) {
+                    continue;
+                }
+                if ("style".equals(xml.getLocalName())) {
+                    id = xml.getAttributeValue(W_NS, "styleId");
+                } else if ("name".equals(xml.getLocalName()) && id != null) {
+                    String name = xml.getAttributeValue(W_NS, "val");
+                    if (name != null) {
+                        names.put(id, name);
+                    }
+                }
+            }
+            xml.close();
+        }
+        return names;
+    }
+
+    /**
+     * 正文流式解析：段落按标题层级输出 Markdown 标题，表格经 {@link TableModel} 统一渲染。
+     * 状态机只保留当前段落/单元格与当前表格网格，内存与文档长度线性无关。
+     */
+    private static String docxBodyMarkdown(OPCPackage pkg, Map<String, String> styles,
+                                           List<String> warnings) throws Exception {
+        PackagePart part = docxPart(pkg, "/word/document.xml");
+        if (part == null) {
+            throw new IllegalStateException("Word 文档缺少正文部件");
+        }
+        StringBuilder out = new StringBuilder();
+        List<List<TableModel.Cell>> grid = null;
+        List<TableModel.Cell> row = null;
+        StringBuilder cell = null;
+        StringBuilder para = null;
+        String paraStyle = null;
+        Integer outlineLvl = null;
+        int cellSpan = 1;
+        int depth = 0;
+        int tblDepth = -1;
+        int trDepth = -1;
+        int tcDepth = -1;
+        int paraDepth = -1;
+        int textDepth = -1;
+        try (InputStream in = part.getInputStream()) {
+            XMLStreamReader xml = wmlReader(in);
+            while (xml.hasNext()) {
+                int event = xml.next();
+                if (event == XMLStreamReader.START_ELEMENT) {
+                    depth++;
+                    if (!W_NS.equals(xml.getNamespaceURI())) {
+                        continue;
+                    }
+                    switch (xml.getLocalName()) {
+                        case "tbl" -> {
+                            if (grid == null) {
+                                grid = new ArrayList<>();
+                                tblDepth = depth;
+                            }
+                        }
+                        case "tr" -> {
+                            if (grid != null && depth == tblDepth + 1) {
+                                row = new ArrayList<>();
+                                trDepth = depth;
+                            }
+                        }
+                        case "tc" -> {
+                            if (row != null && depth == trDepth + 1) {
+                                cell = new StringBuilder();
+                                cellSpan = 1;
+                                tcDepth = depth;
+                            }
+                        }
+                        case "gridSpan" -> {
+                            if (cell != null) {
+                                Integer span = intAttr(xml, "val");
+                                if (span != null && span > 0) {
+                                    cellSpan = span;
+                                }
+                            }
+                        }
+                        case "p" -> {
+                            if (grid == null) {
+                                para = new StringBuilder();
+                                paraStyle = null;
+                                outlineLvl = null;
+                                paraDepth = depth;
+                            }
+                        }
+                        case "pStyle" -> {
+                            if (para != null) {
+                                paraStyle = xml.getAttributeValue(W_NS, "val");
+                            }
+                        }
+                        case "outlineLvl" -> {
+                            if (para != null) {
+                                outlineLvl = intAttr(xml, "val");
+                            }
+                        }
+                        case "t" -> {
+                            if (cell != null || para != null) {
+                                textDepth = depth;
+                            }
+                        }
+                        case "tab", "br", "cr" -> {
+                            if (textDepth == -1) {
+                                if (cell != null) {
+                                    cell.append(' ');
+                                } else if (para != null) {
+                                    para.append(' ');
+                                }
+                            }
+                        }
+                        default -> {
+                        }
+                    }
+                } else if (event == XMLStreamReader.CHARACTERS || event == XMLStreamReader.CDATA) {
+                    if (textDepth != -1) {
+                        if (cell != null) {
+                            cell.append(xml.getText());
+                        } else if (para != null) {
+                            para.append(xml.getText());
+                        }
+                    }
+                } else if (event == XMLStreamReader.END_ELEMENT) {
+                    if (W_NS.equals(xml.getNamespaceURI())) {
+                        switch (xml.getLocalName()) {
+                            case "t" -> {
+                                if (depth == textDepth) {
+                                    textDepth = -1;
+                                }
+                            }
+                            case "p" -> {
+                                if (grid == null && depth == paraDepth) {
+                                    appendDocxParagraph(out, para, paraStyle, outlineLvl, styles);
+                                    para = null;
+                                    paraDepth = -1;
+                                }
+                            }
+                            case "tc" -> {
+                                if (cell != null && depth == tcDepth) {
+                                    row.add(new TableModel.Cell(cell.toString(), cellSpan, 1));
+                                    cell = null;
+                                    tcDepth = -1;
+                                }
+                            }
+                            case "tr" -> {
+                                if (row != null && grid != null && depth == trDepth) {
+                                    if (!row.isEmpty()) {
+                                        grid.add(row);
+                                    }
+                                    row = null;
+                                    trDepth = -1;
+                                }
+                            }
+                            case "tbl" -> {
+                                if (grid != null && depth == tblDepth) {
+                                    if (!grid.isEmpty()) {
+                                        out.append(new TableModel(null, 0, grid).toMarkdown());
+                                    }
+                                    grid = null;
+                                    tblDepth = -1;
+                                }
+                            }
+                            default -> {
+                            }
+                        }
+                    }
+                    depth--;
+                }
+                if (out.length() > MAX_DOCX_CHARS) {
+                    warnings.add("Word 内容超过 " + MAX_DOCX_CHARS + " 字符，已截断后续内容");
+                    break;
+                }
+            }
+            xml.close();
+        }
+        return out.toString();
+    }
+
+    /** 段落输出：识别到标题层级则加 Markdown 标题前缀，空段落跳过。 */
+    private static void appendDocxParagraph(StringBuilder out, StringBuilder para, String styleId,
+                                            Integer outlineLvl, Map<String, String> styles) {
+        if (para == null) {
+            return;
+        }
+        String text = para.toString().strip();
+        if (text.isEmpty()) {
+            return;
+        }
+        Integer level = docxHeadingLevel(styles, styleId, outlineLvl);
+        if (level != null) {
+            out.append("#".repeat(Math.max(1, Math.min(level, 6))))
+                    .append(' ').append(text).append('\n');
+        } else {
+            out.append(text).append('\n');
+        }
     }
 
     /** 识别 Word 标题层级：样式名 heading N / 标题 N，其次大纲级别；非标题返回 null。 */
-    private Integer headingLevel(XWPFDocument document, XWPFParagraph p) {
-        String styleId = p.getStyleID();
-        if (styleId != null && document.getStyles() != null) {
-            var style = document.getStyles().getStyle(styleId);
-            String name = style == null ? "" : style.getName();
-            java.util.regex.Matcher m = java.util.regex.Pattern
-                    .compile("(?i)(?:heading|标题)\\s*(\\d)").matcher(name == null ? "" : name);
-            if (m.find()) {
-                return Integer.parseInt(m.group(1));
+    private static Integer docxHeadingLevel(Map<String, String> styles, String styleId, Integer outlineLvl) {
+        if (styleId != null) {
+            var matcher = HEADING_PATTERN.matcher(styles.getOrDefault(styleId, ""));
+            if (matcher.find()) {
+                return Integer.parseInt(matcher.group(1));
             }
         }
-        try {
-            var ppr = p.getCTP().getPPr();
-            if (ppr != null && ppr.isSetOutlineLvl()) {
-                int lvl = ppr.getOutlineLvl().getVal().intValue() + 1;
-                return lvl <= 9 ? lvl : null;
-            }
-        } catch (Exception ignored) {
+        if (outlineLvl != null) {
+            int level = outlineLvl + 1;
+            return level <= 9 ? level : null;
         }
         return null;
     }
 
-    /** Word 表格 → 统一表格模型（指南 §16）：保留 gridSpan 横向合并，供后续切片重复表头。 */
-    private String docxTableToMarkdown(XWPFTable table) {
-        List<List<TableModel.Cell>> grid = new ArrayList<>();
-        for (XWPFTableRow row : table.getRows()) {
-            List<TableModel.Cell> cells = new ArrayList<>();
-            for (XWPFTableCell cell : row.getTableCells()) {
-                cells.add(new TableModel.Cell(cell.getText(), docxGridSpan(cell), 1));
-            }
-            if (!cells.isEmpty()) {
-                grid.add(cells);
-            }
+    private static Integer intAttr(XMLStreamReader xml, String name) {
+        String value = xml.getAttributeValue(W_NS, name);
+        if (value == null) {
+            return null;
         }
-        return new TableModel(null, 0, grid).toMarkdown();
+        try {
+            return Integer.parseInt(value.strip());
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
-    /** Word 横向合并：gridSpan 表示单元格横跨的网格列数。 */
-    private int docxGridSpan(XWPFTableCell cell) {
-        try {
-            var tcPr = cell.getCTTc().getTcPr();
-            if (tcPr != null && tcPr.getGridSpan() != null && tcPr.getGridSpan().getVal() != null) {
-                return tcPr.getGridSpan().getVal().intValue();
+    private static XMLStreamReader wmlReader(InputStream in) throws Exception {
+        XMLInputFactory factory = XMLInputFactory.newFactory();
+        factory.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+        factory.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+        return factory.createXMLStreamReader(in);
+    }
+
+    private static PackagePart docxPart(OPCPackage pkg, String name) throws Exception {
+        for (PackagePart part : pkg.getParts()) {
+            if (name.equals(part.getPartName().getName())) {
+                return part;
             }
-        } catch (Exception ignored) {
         }
-        return 1;
+        return null;
     }
 
     /**

@@ -9,6 +9,7 @@ import org.apache.poi.xssf.usermodel.XSSFRow;
 import org.apache.poi.xssf.usermodel.XSSFSheet;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import org.apache.poi.xwpf.usermodel.XWPFDocument;
+import org.apache.poi.xwpf.usermodel.XWPFParagraph;
 import org.apache.poi.xwpf.usermodel.XWPFTable;
 import org.junit.jupiter.api.Test;
 
@@ -139,6 +140,44 @@ class ParseServiceTableTest {
 
         assertTrue(text.contains("| 编号 | 金额 |"), text);
         assertTrue(text.contains("| A1 | 100 |"), text);
+    }
+
+    @Test
+    void docxOutlineLevelBecomesMarkdownHeading() throws Exception {
+        byte[] bytes;
+        try (XWPFDocument document = new XWPFDocument()) {
+            XWPFParagraph heading = document.createParagraph();
+            heading.createRun().setText("第一章 概述");
+            var ppr = heading.getCTP().isSetPPr() ? heading.getCTP().getPPr() : heading.getCTP().addNewPPr();
+            ppr.addNewOutlineLvl().setVal(java.math.BigInteger.ZERO);
+            document.createParagraph().createRun().setText("正文内容");
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            document.write(out);
+            bytes = out.toByteArray();
+        }
+
+        String text = parse("doc.docx", bytes).pages().get(0).text();
+
+        assertTrue(text.contains("# 第一章 概述"), text);
+        assertTrue(text.contains("正文内容"), text);
+    }
+
+    @Test
+    void largeDocxKeepsAllParagraphs() throws Exception {
+        byte[] bytes;
+        try (XWPFDocument document = new XWPFDocument()) {
+            for (int i = 0; i < 3000; i++) {
+                document.createParagraph().createRun().setText("段落" + i);
+            }
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            document.write(out);
+            bytes = out.toByteArray();
+        }
+
+        String text = parse("big.docx", bytes).pages().get(0).text();
+
+        assertTrue(text.contains("段落0"), text.substring(0, Math.min(100, text.length())));
+        assertTrue(text.contains("段落2999"));
     }
 
     private ParseService.ParseOutcome parse(String fileName, String content) throws Exception {
