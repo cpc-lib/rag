@@ -44,6 +44,18 @@ class ParseServiceDocTest {
         assertTrue(text.contains("| K |"), text);
     }
 
+    @Test
+    void simpleTableDocRendersTableAndSurroundingParagraphs() throws Exception {
+        String text = parse("simple-table.doc");
+
+        assertTrue(text.contains("contains a paragraph, a table"), text);
+        assertTrue(text.contains("| Cell 1,1 | Cell 1,2 | Cell 1,3 |"), text);
+        assertTrue(text.contains("| Cell 2,1 | Cell 2,2 | Cell 2,3 |"), text);
+        assertTrue(text.contains("This text is below the table."), text);
+        // 段落顺序：正文 → 表格 → 正文
+        assertTrue(text.indexOf("| Cell 1,1 |") < text.indexOf("This text is below the table."), text);
+    }
+
     private String parse(String resource) throws Exception {
         byte[] bytes = getClass().getResourceAsStream("/doc/" + resource).readAllBytes();
         ObjectStorage minio = mock(ObjectStorage.class);
