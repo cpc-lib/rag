@@ -155,10 +155,11 @@ public class LlmClient {
                     .bodyToMono(JsonNode.class)
                     .retryWhen(networkRetry())
                     .block(blockTimeout(timeoutSeconds));
-            if (resp == null || !resp.has("choices")) {
-                throw new IllegalStateException("LLM 响应缺少 choices");
+            JsonNode choices = resp == null ? null : resp.path("choices");
+            if (choices == null || !choices.isArray() || choices.isEmpty()) {
+                throw new IllegalStateException("LLM 响应缺少有效 choices");
             }
-            JsonNode message = resp.path("choices").get(0).path("message");
+            JsonNode message = choices.get(0).path("message");
             // usage 挂到返回的 message 上，调用方据此累加 Token 消耗（非流式工具轮也会有消耗）
             if (message instanceof ObjectNode node && resp.has("usage")) {
                 node.set("usage", resp.get("usage"));
@@ -204,8 +205,9 @@ public class LlmClient {
                         JsonNode delta = node.path("choices").path(0).path("delta");
                         String content = delta.path("content").asText(null);
                         JsonNode usage = node.get("usage");
-                        Long prompt = usage == null ? null : usage.path("prompt_tokens").asLong(0);
-                        Long completion = usage == null ? null : usage.path("completion_tokens").asLong(0);
+                        boolean hasUsage = usage != null && usage.isObject();
+                        Long prompt = hasUsage ? usage.path("prompt_tokens").asLong(0) : null;
+                        Long completion = hasUsage ? usage.path("completion_tokens").asLong(0) : null;
                         if (content == null && prompt == null) {
                             return reactor.core.publisher.Mono.empty();
                         }

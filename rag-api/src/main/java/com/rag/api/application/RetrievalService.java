@@ -200,7 +200,12 @@ public class RetrievalService {
         log.info("RRF 融合 kb={} queries={} rrfK={} 向量={}条 关键词={}条 双路重叠={}条 融合去重={}条 候选={}条 vectorAvailable={} keywordAvailable={}",
                 kbId, queries.size(), rc.rrfK, vectorIds.size(), keywordIds.size(), overlap, rrf.size(),
                 candidateIds.size(), vectorAvailable, keywordAvailable);
-        List<Long> topIds = rerankIfEnabled(kb, question, candidateIds, rc.topK);
+        // 多轮改写后 Rerank 优先使用独立改写的主 Query，避免指代型原问题打分失真
+        String rerankQuery = (extraQueries != null && !extraQueries.isEmpty()
+                && extraQueries.get(0) != null && !extraQueries.get(0).isBlank())
+                ? extraQueries.get(0).trim()
+                : question;
+        List<Long> topIds = rerankIfEnabled(kb, rerankQuery, candidateIds, rc.topK);
         log.info("检索最终排序 kb={} topK={} ids={}", kbId, topIds.size(), topIds);
 
         // 4. child → parent 扩展：同 parent 去重（保留最高排名），parent 内容作为引用上下文
@@ -239,6 +244,7 @@ public class RetrievalService {
                 : documentMapper.selectByIds(kb.getTenantId(), docIds).stream()
                 // 引用与预签名 URL 只允许来自当前知识库/租户的文档
                 .filter(d -> kb.getId().equals(d.getKbId()) && kb.getTenantId().equals(d.getTenantId()))
+                .filter(d -> d.getStatus() == null || "READY".equals(d.getStatus()))
                 .collect(Collectors.toMap(DocumentEntity::getId, Function.identity()));
 
         List<Citation> citations = new ArrayList<>();
@@ -265,6 +271,10 @@ public class RetrievalService {
                 continue;
             }
             DocumentEntity doc = docs.get(unit.getDocumentId());
+            if (doc == null) {
+                // 已删除或未就绪文档的残留切片不进入引用和 Prompt
+                continue;
+            }
             String sectionPath = child.getSectionPath();
             if (sectionPath == null || sectionPath.isBlank()) {
                 sectionPath = child.getSectionTitle();
@@ -272,18 +282,20 @@ public class RetrievalService {
             if (sectionPath == null || sectionPath.isBlank()) {
                 sectionPath = unit.getSectionPath();
             }
+            String unitContent = unit.getContent() == null ? "" : unit.getContent();
+            String childContent = child.getContent() == null ? "" : child.getContent();
             Citation citation = new Citation(seq, id,
                     unit.getId().equals(child.getId()) ? null : unit.getId(), unit.getDocumentId(),
-                    doc == null ? "" : doc.getFileName(),
+                    doc.getFileName() == null ? "" : doc.getFileName(),
                     child.getPage() == null ? 0 : child.getPage(), sectionPath, child.getContentType(),
-                    doc == null ? null : minio.presignUrl(doc.getObjectKey()),
-                    unit.getContent(), child.getBbox(), child.getSourceId(), child.getBlockType(),
+                    minio.presignUrl(doc.getObjectKey()),
+                    unitContent, child.getBbox(), child.getSourceId(), child.getBlockType(),
                     imageUrl(child));
             int remaining = rc.maxContextTokens - usedTokens;
             if (countTokens(citation.material()) > remaining && unit != child) {
                 citation = new Citation(seq, id, null, child.getDocumentId(), citation.documentName(),
                         citation.page(), sectionPath, child.getContentType(), citation.previewUrl(),
-                        child.getContent(), citation.bbox(), citation.sourceId(), child.getBlockType(),
+                        childContent, citation.bbox(), citation.sourceId(), child.getBlockType(),
                         citation.imageUrl());
                 unitKey = child.getId();
             }
@@ -474,8 +486,9 @@ public class RetrievalService {
         }
         int tokens = 0;
         int asciiRun = 0;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
+        for (int i = 0; i < text.length();) {
+            int c = text.codePointAt(i);
+            i += Character.charCount(c);
             if (isAsciiAlnum(c)) {
                 asciiRun++;
                 continue;

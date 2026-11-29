@@ -86,11 +86,11 @@ public class ChatOrchestrator {
                     trimHistory(chatSessionService.historyMessages(session.tenantId(), session.userId(), sid));
             send(emitter, "session", Map.of("sessionId", sid));
 
-            // 提示词模板（必须属于当前知识库且用户已获授权）
+            // 提示词模板（必须属于当前知识库且用户已获授权；使用 kb.getTenantId() 兼容平台管理员跨租户问答）
             PromptTemplateEntity template = promptId == null
-                    ? promptTemplateService.getDefault(session.tenantId(), kbId)
-                    : promptTemplateService.get(session.tenantId(), promptId);
-            if (template.getKbId() != kbId) {
+                    ? promptTemplateService.getDefault(kb.getTenantId(), kbId)
+                    : promptTemplateService.get(kb.getTenantId(), promptId);
+            if (!java.util.Objects.equals(template.getKbId(), kbId)) {
                 throw BizException.badRequest("提示词模板与知识库不匹配");
             }
             userManageService.requirePrompt(template.getId());
@@ -122,7 +122,13 @@ public class ChatOrchestrator {
                                 intent, toolsCfg, session, kbId, citations, answer,
                                 promptTokens, completionTokens, emitter);
                     }
+                } catch (ClientDisconnectedException e) {
+                    throw e;
                 } catch (Exception e) {
+                    if (!answer.isEmpty()) {
+                        // 已向客户端推送部分回答后不再降级重跑，避免内容拼接错乱
+                        throw e;
+                    }
                     log.warn("工具调用失败（降级为纯知识库问答）: {}", e.getMessage());
                     toolHit = false;
                 }
@@ -156,9 +162,10 @@ public class ChatOrchestrator {
             persist(session, sid, kbId, question, answer.toString(), citations, (int) usage);
             emitter.complete();
         } catch (ClientDisconnectedException e) {
-            // 客户端已断开：不再尝试推送，保留已生成的部分答案
+            // 客户端已断开：不再尝试推送，保留已生成的部分答案与已消耗 Token
             log.info("客户端已断开，终止上游生成 tenant={} kb={}", session.tenantId(), kbId);
-            persist(session, sid, kbId, question, answer.toString(), citations, 0);
+            persist(session, sid, kbId, question, answer.toString(), citations,
+                    (int) (promptTokens.get() + completionTokens.get()));
             try {
                 emitter.complete();
             } catch (Exception ignored) {
@@ -167,12 +174,14 @@ public class ChatOrchestrator {
         } catch (BizException e) {
             log.warn("问答中断 tenant={} kb={}: {}", session.tenantId(), kbId, e.getMessage());
             safeSendError(emitter, e.getErrorCode().name(), e.getMessage());
-            persist(session, sid, kbId, question, answer.toString(), citations, 0);
+            persist(session, sid, kbId, question, answer.toString(), citations,
+                    (int) (promptTokens.get() + completionTokens.get()));
             emitter.complete();
         } catch (Exception e) {
             log.error("问答异常 tenant={} kb={}", session.tenantId(), kbId, e);
             safeSendError(emitter, "LLM_ERROR", "生成过程发生异常: " + e.getMessage());
-            persist(session, sid, kbId, question, answer.toString(), citations, 0);
+            persist(session, sid, kbId, question, answer.toString(), citations,
+                    (int) (promptTokens.get() + completionTokens.get()));
             emitter.complete();
         }
     }
@@ -208,7 +217,7 @@ public class ChatOrchestrator {
             JsonNode resp;
             try {
                 resp = llmClient.chatOnce(cfg.getBaseUrl(), cfg.getApiKey(), cfg.getModel(),
-                        messages, toolDefs, intentParams, timeoutSeconds);
+                        messages, toolDefs, params, timeoutSeconds);
             } catch (Exception e) {
                 log.warn("工具循环第{}轮调用失败，直接生成最终答案: {}", round + 1, e.getMessage());
                 break;
@@ -265,17 +274,31 @@ public class ChatOrchestrator {
                     try {
                         RetrievalService.RetrievalResult rr =
                                 retrievalService.retrieve(session, kbId, query);
-                        // 多次检索按 chunkId 去重累积，工具摘要不能取代可验证引用
+                        // 多次检索按有效单元（parent 优先，否则 child）去重，并统一分配全局递增 seq，
+                        // 确保模型引用的角标与前端展示的 citations 编号一一对应
+                        List<RetrievalService.Citation> roundCitations = new ArrayList<>();
                         for (RetrievalService.Citation c : rr.citations()) {
-                            if (citations.stream().noneMatch(x -> x.chunkId() == c.chunkId())) {
-                                citations.add(c);
+                            long unitKey = c.parentChunkId() != null ? c.parentChunkId() : c.chunkId();
+                            RetrievalService.Citation existing = citations.stream()
+                                    .filter(x -> (x.parentChunkId() != null ? x.parentChunkId() : x.chunkId()) == unitKey)
+                                    .findFirst().orElse(null);
+                            if (existing != null) {
+                                roundCitations.add(existing);
+                            } else {
+                                RetrievalService.Citation renumbered = new RetrievalService.Citation(
+                                        citations.size() + 1, c.chunkId(), c.parentChunkId(), c.documentId(),
+                                        c.documentName(), c.page(), c.sectionPath(), c.contentType(),
+                                        c.previewUrl(), c.content(), c.bbox(), c.sourceId(), c.blockType(),
+                                        c.imageUrl());
+                                citations.add(renumbered);
+                                roundCitations.add(renumbered);
                             }
                         }
                         send(emitter, "search_result", Map.of("citations", citations,
                                 "degraded", rr.degraded(),
                                 "vectorAvailable", rr.vectorAvailable(),
                                 "keywordAvailable", rr.keywordAvailable()));
-                        yield buildMaterial(rr.citations());
+                        yield buildMaterial(roundCitations);
                     } catch (Exception e) {
                         log.warn("知识库工具检索失败 tenant={} kb={}: {}",
                                 session.tenantId(), kbId, e.getMessage());
@@ -316,6 +339,10 @@ public class ChatOrchestrator {
             tokens += cost;
         }
         Collections.reverse(kept);
+        // 截断后首条若是 assistant（如超长回复触发上限），移除以满足模型网关 user/assistant 交替约束
+        while (!kept.isEmpty() && "assistant".equals(kept.get(0).role())) {
+            kept.remove(0);
+        }
         return kept;
     }
 

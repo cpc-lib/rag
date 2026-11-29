@@ -102,6 +102,19 @@ class QueryRewriteTest {
         assertTrue(service.expand(cfg, history(), "继续说明").isEmpty());
     }
 
+    @Test
+    void plainEnglishAcronymsStillRewriteWhileMultilineExactTokenSkips() {
+        when(llmClient.chatOnce(anyString(), anyString(), anyString(), anyList(), isNull(), any(), anyInt()))
+                .thenReturn(message("{\"queries\":[\"RAG 平台 API 怎么调用\"]}"));
+
+        // 普通英文词/缩写（API/PDF/RAG）不应被 camelCase 分支误杀
+        assertEquals(List.of("RAG 平台 API 怎么调用"),
+                service.expand(cfg, history(), "它的 API 怎么用？"));
+        // 多行输入中含精确标识（UUID/URL/camelCase）应跳过改写
+        assertTrue(service.expand(cfg, history(), "帮忙看下\nhttps://example.com/a").isEmpty());
+        assertTrue(service.expand(cfg, history(), "getUserById 报错了").isEmpty());
+    }
+
     private List<LlmClient.LlmMessage> history() {
         return List.of(new LlmClient.LlmMessage("user", "RAG 平台有哪些限制？"),
                 new LlmClient.LlmMessage("assistant", "主要限制在存储与并发上。"));

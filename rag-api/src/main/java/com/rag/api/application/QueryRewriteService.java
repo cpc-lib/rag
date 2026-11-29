@@ -33,12 +33,12 @@ public class QueryRewriteService {
 
     /** 精确标识类问题不进入改写：UUID、URL/接口路径、错误码、snake_case、camelCase、长数字。 */
     private static final Pattern EXACT_TOKEN = Pattern.compile(
-            "(?i).*(\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b"
+            "(?i:\\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\b"
                     + "|https?://\\S+|/api/\\S*"
                     + "|\\b[a-z]{2,}[-_]?\\d{2,}\\b"
-                    + "|[a-z0-9]+_[a-z0-9_]+"
+                    + "|[a-z0-9]+_[a-z0-9_]+)"
                     + "|\\b[a-z]+[A-Z][a-zA-Z0-9]*\\b"
-                    + "|\\d{6,}).*");
+                    + "|\\d{6,}");
 
     private final LlmClient llmClient;
     private final ObjectMapper objectMapper;
@@ -59,7 +59,7 @@ public class QueryRewriteService {
         if (history == null || history.isEmpty()) {
             return List.of();
         }
-        if (EXACT_TOKEN.matcher(question).matches()) {
+        if (EXACT_TOKEN.matcher(question).find()) {
             log.debug("Query 含精确标识，跳过改写: {}", question);
             return List.of();
         }
