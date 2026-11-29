@@ -20,8 +20,8 @@ public enum DocumentStage {
     private static final Map<DocumentStage, Set<DocumentStage>> ALLOWED = Map.of(
             UPLOADED, EnumSet.of(PARSING, EMBEDDING),
             PARSING, EnumSet.of(PARSING, CHUNKING, FAILED, STOPPED),
-            CHUNKING, EnumSet.of(CHUNKING, EMBEDDING, FAILED, STOPPED),
-            EMBEDDING, EnumSet.of(EMBEDDING, INDEXING, FAILED, STOPPED),
+            CHUNKING, EnumSet.of(PARSING, CHUNKING, EMBEDDING, FAILED, STOPPED),
+            EMBEDDING, EnumSet.of(PARSING, EMBEDDING, INDEXING, READY, FAILED, STOPPED),
             INDEXING, EnumSet.of(INDEXING, READY, FAILED, STOPPED, PARSING, EMBEDDING),
             READY, EnumSet.of(PARSING, EMBEDDING, STOPPED),
             FAILED, EnumSet.of(PARSING, EMBEDDING),

@@ -32,10 +32,12 @@ public class PromptTemplateController {
 
     @GetMapping
     public ApiResult<List<PromptTemplateEntity>> list(@RequestParam(required = false) Long kbId) {
-        // kbId 非空（问答页）：按知识库 + 用户授权过滤；否则为管理页/授权弹窗返回租户全部
-        return ApiResult.ok(kbId == null
-                ? promptTemplateService.list(TenantContext.require().tenantId())
-                : userManageService.visiblePrompts(kbId));
+        // kbId 非空（问答页）：按知识库 + 用户授权过滤；否则为管理页/授权弹窗返回租户全部（仅管理员）
+        if (kbId == null) {
+            AuthGuard.requireTenantAdmin();
+            return ApiResult.ok(promptTemplateService.list(TenantContext.require().tenantId()));
+        }
+        return ApiResult.ok(userManageService.visiblePrompts(kbId));
     }
 
     @PostMapping

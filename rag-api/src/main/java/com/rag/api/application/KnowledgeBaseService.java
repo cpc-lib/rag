@@ -90,6 +90,11 @@ public class KnowledgeBaseService {
         return kb;
     }
 
+    /** 校验知识库归属及普通用户的 user_kb 授权（读接口统一使用）。 */
+    public KnowledgeBaseEntity getAccessible(long kbId) {
+        return userManageService.requireKbAccess(kbId);
+    }
+
     public KnowledgeBaseEntity update(long kbId, Dtos.KbUpdateReq req) {
         KnowledgeBaseEntity kb = getOwned(kbId);
         if (TenantContext.require().userType() != 1) {

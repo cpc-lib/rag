@@ -112,7 +112,12 @@ public class EsSearchClient {
             client.deleteByQuery(d -> d.index(index)
                     .query(q -> q.term(t -> t.field("documentId").value(String.valueOf(documentId)))));
         } catch (Exception e) {
-            log.warn("ES 删除文档向量失败 index={} doc={}: {}", index, documentId, e.getMessage());
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            if (msg.contains("index_not_found_exception") || msg.contains("404")) {
+                return;
+            }
+            log.warn("ES 删除文档向量失败 index={} doc={}: {}", index, documentId, msg);
+            throw new BizException(ErrorCode.UPSTREAM, "ES 删除文档向量失败: " + msg);
         }
     }
 

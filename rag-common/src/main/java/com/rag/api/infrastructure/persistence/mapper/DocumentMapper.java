@@ -39,8 +39,11 @@ public interface DocumentMapper {
                         @Param("status") String status,
                         @Param("progress") Integer progress);
 
-    /** 重新解析：仅 READY/FAILED 状态可流转为 PARSING。 */
+    /** 重新解析：仅 READY/FAILED 状态可流转为 PARSING，并复位停止标记。 */
     int reparseById(@Param("id") Long id);
+
+    /** 切片变更触发重建索引：仅 READY/FAILED 状态可流转为 EMBEDDING，并复位停止标记。 */
+    int startReindexById(@Param("id") Long id);
 
     int updateStatusById(@Param("id") Long id, @Param("status") String status);
 

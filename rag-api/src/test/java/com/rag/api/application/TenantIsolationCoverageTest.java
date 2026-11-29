@@ -153,7 +153,7 @@ class TenantIsolationCoverageTest {
                 cleanupTaskMapper, knowledgeBaseService, quotaService, modelService, minio, es, milvus,
                 publisher, objectMapper, fileLibraryService, sha256Publisher);
         chunkAppService = new ChunkAppService(chunkMapper, documentMapper, taskMapper,
-                knowledgeBaseService, publisher, minio);
+                knowledgeBaseService, publisher, minio, objectMapper);
         chatSessionService = new ChatSessionService(chatSessionMapper, chatMessageMapper, objectMapper);
         promptTemplateServiceUnderTest = new PromptTemplateService(promptMapper, kbMapper, userPromptMapper);
         retrievalService = new RetrievalService(kbMapper, modelService, chunkMapper, documentMapper,
@@ -183,23 +183,43 @@ class TenantIsolationCoverageTest {
     }
 
     @Test
-    void sameTenantDocumentDownloadUrlIsPresigned() {
+    void sameTenantAuthorizedUserDocumentDownloadUrlIsPresigned() {
         session("tenant-a", 2);
         when(documentMapper.selectById(11L)).thenReturn(doc(11L, 9L, "tenant-a"));
         when(kbMapper.selectById(9L)).thenReturn(kb("tenant-a"));
+        when(userKbMapper.countByUserIdAndKbId(1L, 9L)).thenReturn(1L);
         when(minio.presignUrl("tenant-a/9/a.txt")).thenReturn("https://minio/a.txt");
 
         assertEquals("https://minio/a.txt", documentAppService.downloadUrl(11L));
     }
 
     @Test
+    void sameTenantUnauthorizedUserCannotReadOrDeleteDocumentOrChunk() {
+        session("tenant-a", 2);
+        when(documentMapper.selectById(11L)).thenReturn(doc(11L, 9L, "tenant-a"));
+        when(kbMapper.selectById(9L)).thenReturn(kb("tenant-a"));
+        when(userKbMapper.countByUserIdAndKbId(1L, 9L)).thenReturn(0L);
+
+        BizException readEx = assertThrows(BizException.class, () -> documentAppService.downloadUrl(11L));
+        assertEquals(ErrorCode.FORBIDDEN, readEx.getErrorCode());
+
+        BizException delDocEx = assertThrows(BizException.class, () -> documentAppService.delete(11L));
+        assertEquals(ErrorCode.FORBIDDEN, delDocEx.getErrorCode());
+
+        BizException delChunkEx = assertThrows(BizException.class, () -> chunkAppService.delete(88L));
+        assertEquals(ErrorCode.FORBIDDEN, delChunkEx.getErrorCode());
+        verifyNoInteractions(es, minio, publisher);
+    }
+
+    @Test
     void crossTenantDocumentDeleteDoesNotTouchStorage() {
-        session("tenant-b", 2);
+        session("tenant-b", 1);
         when(documentMapper.selectById(11L)).thenReturn(doc(11L, 9L, "tenant-a"));
         when(kbMapper.selectById(9L)).thenReturn(kb("tenant-a"));
 
-        assertThrows(BizException.class, () -> documentAppService.delete(11L));
+        BizException ex = assertThrows(BizException.class, () -> documentAppService.delete(11L));
 
+        assertEquals(ErrorCode.NOT_FOUND, ex.getErrorCode());
         verifyNoInteractions(es, minio);
         verify(chunkMapper, never()).logicDeleteByDocumentId(anyLong());
         verify(documentMapper, never()).logicDeleteById(anyLong());
@@ -243,7 +263,7 @@ class TenantIsolationCoverageTest {
 
     @Test
     void crossTenantChunkCreateIsRejected() {
-        session("tenant-b", 2);
+        session("tenant-b", 1);
         when(documentMapper.selectById(11L)).thenReturn(doc(11L, 9L, "tenant-a"));
         when(kbMapper.selectById(9L)).thenReturn(kb("tenant-a"));
 

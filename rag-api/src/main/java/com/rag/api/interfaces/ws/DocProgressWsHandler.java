@@ -1,20 +1,19 @@
 package com.rag.api.interfaces.ws;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rag.api.common.TenantContext;
 import com.rag.api.infrastructure.persistence.entity.DocumentEntity;
 import com.rag.api.infrastructure.persistence.mapper.DocumentMapper;
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
+import com.rag.api.infrastructure.persistence.mapper.UserKbMapper;
+import com.rag.api.interfaces.security.JwtAuthFilter;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.CloseStatus;
 import org.springframework.web.socket.TextMessage;
 import org.springframework.web.socket.WebSocketSession;
 import org.springframework.web.socket.handler.TextWebSocketHandler;
 
-import javax.crypto.SecretKey;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -25,37 +24,31 @@ import java.util.concurrent.ConcurrentHashMap;
 /**
  * 文档处理进度 WebSocket：浏览器连接 /ws/doc-progress?token=xxx 后发送 {"docId":N} 订阅，
  * 后端将 Worker 经 Redis 广播的进度事件按 docId 推给已订阅的会话。
- * 鉴权：握手时解析 ?token=；订阅时校验文档归属（租户）。
+ * 鉴权：握手时复用 JwtAuthFilter 校验签名 + Redis 会话与黑名单；订阅时校验文档归属与 user_kb 授权。
  */
 @Component
 @Slf4j
+@RequiredArgsConstructor
 public class DocProgressWsHandler extends TextWebSocketHandler {
 
     /** docId → 订阅该文档的会话集合。 */
     private final Map<Long, Set<WebSocketSession>> subscribers = new ConcurrentHashMap<>();
 
+    private final JwtAuthFilter jwtAuthFilter;
     private final DocumentMapper documentMapper;
+    private final UserKbMapper userKbMapper;
     private final ObjectMapper objectMapper;
-    private final SecretKey key;
-
-    public DocProgressWsHandler(@Value("${rag.jwt.secret}") String secret,
-                                DocumentMapper documentMapper,
-                                ObjectMapper objectMapper) {
-        this.documentMapper = documentMapper;
-        this.objectMapper = objectMapper;
-        this.key = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
-    }
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
-        try {
-            String token = tokenOf(session.getUri());
-            Claims claims = Jwts.parser().verifyWith(key).build().parseSignedClaims(token).getPayload();
-            session.getAttributes().put("userId", Long.parseLong(claims.getSubject()));
-            session.getAttributes().put("tenantId", claims.get("tid", String.class));
-        } catch (Exception e) {
-            session.close(CloseStatus.POLICY_VIOLATION.withReason("凭证无效"));
+        TenantContext.Session auth = jwtAuthFilter.authenticateToken(tokenOf(session.getUri()));
+        if (auth == null) {
+            session.close(CloseStatus.POLICY_VIOLATION.withReason("凭证无效或已失效"));
+            return;
         }
+        session.getAttributes().put("userId", auth.userId());
+        session.getAttributes().put("tenantId", auth.tenantId());
+        session.getAttributes().put("userType", auth.userType());
     }
 
     @Override
@@ -72,10 +65,16 @@ public class DocProgressWsHandler extends TextWebSocketHandler {
             }
             return;
         }
+        Long userId = (Long) session.getAttributes().get("userId");
         String tenantId = (String) session.getAttributes().get("tenantId");
+        Integer userType = (Integer) session.getAttributes().get("userType");
         DocumentEntity e = documentMapper.selectById(docId);
-        // 跨租户订阅静默忽略，不泄露资源存在性
-        if (e == null || tenantId == null || !tenantId.equals(e.getTenantId())) {
+        // 跨租户或未授权知识库订阅静默忽略，不泄露资源存在性
+        if (e == null || tenantId == null || userId == null || userType == null
+                || !tenantId.equals(e.getTenantId())) {
+            return;
+        }
+        if (userType == 2 && userKbMapper.countByUserIdAndKbId(userId, e.getKbId()) == 0) {
             return;
         }
         subscribers.computeIfAbsent(docId, k -> ConcurrentHashMap.newKeySet()).add(session);

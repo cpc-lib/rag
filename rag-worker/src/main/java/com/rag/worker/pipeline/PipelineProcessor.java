@@ -63,6 +63,7 @@ public class PipelineProcessor {
     private final PipelineTaskMapper taskMapper;
     private final ObjectMapper objectMapper;
     private final DocProgressPublisher docProgressPublisher;
+    private final org.springframework.transaction.support.TransactionTemplate transactionTemplate;
 
     public void process(RetryPublisher.IngestMessage msg, PipelineTaskEntity task) {
         long startedAt = System.currentTimeMillis();
@@ -103,7 +104,15 @@ public class PipelineProcessor {
     }
 
     private ModelEntity findEnabled(String tenantId, String type) {
-        return modelMapper.selectEnabledByTenantIdAndType(tenantId, type);
+        ModelEntity m = modelMapper.selectEnabledByTenantIdAndType(tenantId, type);
+        if (m != null && m.getBaseUrl() != null && !m.getBaseUrl().isBlank() && !"000000".equals(tenantId)) {
+            try {
+                com.rag.api.common.OutboundUrlValidator.validateModelBaseUrl(m.getBaseUrl(), true);
+            } catch (IllegalArgumentException e) {
+                throw new NonRetryableException("模型 Base URL 违反出站安全策略: " + e.getMessage());
+            }
+        }
+        return m;
     }
 
     private void parseFlow(DocumentEntity doc, KnowledgeBaseEntity kb,
@@ -357,12 +366,21 @@ public class PipelineProcessor {
                 doc.getId(), System.currentTimeMillis() - embedStart, chunks.size(), totalBatches);
         checkStop(doc);
 
+        // 写入索引前复查文档是否已被删除，避免并发删除产生永久幽灵索引
+        if (documentMapper.selectById(doc.getId()) == null) {
+            throw new StoppedException(doc.getId());
+        }
+        // 刷新知识库最新索引版本/重建状态，避免 REBUILD_KB 期间旧快照导致丢数
+        KnowledgeBaseEntity latestKb = kbMapper.selectById(kb.getId());
+        if (latestKb == null) {
+            throw new StoppedException(doc.getId());
+        }
         setStage(doc, "INDEXING", idxStart);
         long indexStart = System.currentTimeMillis();
         int dim = embedding.getEmbeddingDim() == null ? vectors.get(0).length : embedding.getEmbeddingDim();
         List<Long> keepIds = chunks.stream().map(ChunkEntity::getId).toList();
-        List<String> milvusNames = writeNames(kb.getMilvusCollection(), kb);
-        List<String> esNames = writeNames(kb.getEsIndex(), kb);
+        List<String> milvusNames = writeNames(latestKb.getMilvusCollection(), latestKb);
+        List<String> esNames = writeNames(latestKb.getEsIndex(), latestKb);
         List<long[]> ids = chunks.stream().map(c -> new long[]{c.getId(), doc.getId()}).toList();
         // 先写新版本（upsert 按 chunk_id 覆盖），旧向量在新版本写完前一直可读；
         // 知识库重建期间同时写目标版本，避免重建期间新增/更新的文档在切换后丢失
@@ -408,6 +426,16 @@ public class PipelineProcessor {
         if (!mismatches.isEmpty()) {
             throw new IllegalStateException("双索引写入数量不一致 doc=" + doc.getId()
                     + " expected=" + chunks.size() + " 偏差=" + mismatches);
+        }
+        // 写完后二次确认：若写入窗口内文档被删除，立即回滚清理刚写入的索引数据
+        if (documentMapper.selectById(doc.getId()) == null) {
+            for (String milvusName : milvusNames) {
+                try { milvusIndexer.deleteByDocument(milvusName, doc.getId()); } catch (Exception ignored) {}
+            }
+            for (String esName : esNames) {
+                try { esIndexer.deleteByDocument(esName, doc.getId()); } catch (Exception ignored) {}
+            }
+            throw new StoppedException(doc.getId());
         }
         log.info("阶段完成 doc={} stage=INDEXING costMs={} chunks={} es={} milvus={}",
                 doc.getId(), System.currentTimeMillis() - indexStart, chunks.size(), esNames, milvusNames);
@@ -465,6 +493,13 @@ public class PipelineProcessor {
     private void persistPlans(DocumentEntity doc, List<ChunkPlan> plans,
                               Map<Integer, ParseService.RawPage> pageIndex,
                               List<ImageAssetService.ImageAsset> images) {
+        // 原子事务：避免中途失败留下半成品切片，被 startProcessing 误判为可断点续跑
+        transactionTemplate.executeWithoutResult(status -> doPersistPlans(doc, plans, pageIndex, images));
+    }
+
+    private void doPersistPlans(DocumentEntity doc, List<ChunkPlan> plans,
+                                Map<Integer, ParseService.RawPage> pageIndex,
+                                List<ImageAssetService.ImageAsset> images) {
         chunkMapper.logicDeleteAutoByDocumentId(doc.getId());
         ChunkEntity maxSeqChunk = chunkMapper.selectMaxSeqByDocumentId(doc.getId());
         Integer maxSeq = maxSeqChunk == null ? null : maxSeqChunk.getSeq();
@@ -589,8 +624,9 @@ public class PipelineProcessor {
 
     private void setStage(DocumentEntity doc, String status, int progress) {
         if ("READY".equals(status)) {
-            // 成功后清掉历史失败信息（updateById 忽略 null，只能置空串覆盖）
+            // 成功后清掉历史失败信息与可能残留在 INDEXING 阶段的停止标记
             doc.setErrorMsg("");
+            doc.setStopRequested(0);
         }
         DocumentStage from = DocumentStage.of(doc.getStatus());
         DocumentStage to = DocumentStage.of(status);

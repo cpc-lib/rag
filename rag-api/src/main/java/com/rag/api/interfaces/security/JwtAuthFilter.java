@@ -70,7 +70,39 @@ public class JwtAuthFilter extends OncePerRequestFilter {
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         String path = request.getRequestURI();
-        return WHITELIST.contains(path) || path.startsWith("/actuator") || path.startsWith("/error");
+        return WHITELIST.contains(path)
+                || path.startsWith("/actuator")
+                || path.startsWith("/error")
+                || path.startsWith("/ws/");
+    }
+
+    /**
+     * 校验 JWT 签名 + Redis 黑名单 + Redis 会话（供 HTTP Filter 与 WebSocket 握手共享），
+     * 校验通过返回权威会话并触发滑动续期；失效/伪造返回 null。
+     */
+    public TenantContext.Session authenticateToken(String token) {
+        if (token == null || token.isBlank()) {
+            return null;
+        }
+        try {
+            Claims claims = Jwts.parser().verifyWith(key).build().parseSignedClaims(token).getPayload();
+            String jti = claims.getId();
+            if (jti == null) {
+                return null;
+            }
+            if (Boolean.TRUE.equals(redis.hasKey(BL_PREFIX + jti))) {
+                return null;
+            }
+            String sessJson = redis.opsForValue().get(SESS_PREFIX + jti);
+            if (sessJson == null) {
+                return null;
+            }
+            TenantContext.Session session = objectMapper.readValue(sessJson, TenantContext.Session.class);
+            renewIfNeeded(jti);
+            return session;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     @Override

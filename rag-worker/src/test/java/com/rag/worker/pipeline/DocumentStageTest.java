@@ -20,9 +20,13 @@ class DocumentStageTest {
         assertTrue(DocumentStage.canTransit(DocumentStage.STOPPED, DocumentStage.EMBEDDING));
         // 进度上报允许同状态重复
         assertTrue(DocumentStage.canTransit(DocumentStage.EMBEDDING, DocumentStage.EMBEDDING));
-        // 僵尸任务恢复：中断在索引阶段的文档允许回退重跑
+        // 僵尸任务恢复/重试：中断在切片、向量化或索引阶段的文档允许回退重跑
+        assertTrue(DocumentStage.canTransit(DocumentStage.CHUNKING, DocumentStage.PARSING));
+        assertTrue(DocumentStage.canTransit(DocumentStage.EMBEDDING, DocumentStage.PARSING));
         assertTrue(DocumentStage.canTransit(DocumentStage.INDEXING, DocumentStage.PARSING));
         assertTrue(DocumentStage.canTransit(DocumentStage.INDEXING, DocumentStage.EMBEDDING));
+        // 空切片 REINDEX：清理完旧索引后直接置 READY
+        assertTrue(DocumentStage.canTransit(DocumentStage.EMBEDDING, DocumentStage.READY));
     }
 
     @Test

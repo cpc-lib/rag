@@ -1,6 +1,7 @@
 package com.rag.api.application;
 
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rag.api.common.BizException;
 import com.rag.api.infrastructure.mq.IngestPublisher;
 import com.rag.api.infrastructure.persistence.entity.ChunkEntity;
@@ -14,6 +15,7 @@ import com.rag.api.interfaces.dto.Dtos;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * 切片管理：人工增删改后触发 REINDEX 任务（spec 3.2）。
@@ -29,6 +31,7 @@ public class ChunkAppService {
     private final KnowledgeBaseService knowledgeBaseService;
     private final IngestPublisher publisher;
     private final ObjectStorage objectStorage;
+    private final ObjectMapper objectMapper;
 
     public Page<ChunkEntity> page(long documentId, long page, long size) {
         assertDocOwned(documentId);
@@ -55,7 +58,9 @@ public class ChunkAppService {
         }
     }
 
+    @Transactional
     public ChunkEntity create(Dtos.ChunkCreateReq req) {
+        requireTenantAdmin();
         DocumentEntity doc = assertDocOwned(req.documentId());
         requireEditable(doc);
         ChunkEntity chunk = new ChunkEntity();
@@ -76,7 +81,9 @@ public class ChunkAppService {
         return chunk;
     }
 
+    @Transactional
     public ChunkEntity update(long chunkId, Dtos.ChunkUpdateReq req) {
+        requireTenantAdmin();
         ChunkEntity chunk = getOwnedChunk(chunkId);
         requireChild(chunk);
         DocumentEntity doc = documentMapper.selectById(chunk.getDocumentId());
@@ -101,7 +108,9 @@ public class ChunkAppService {
         return chunk;
     }
 
+    @Transactional
     public void delete(long chunkId) {
+        requireTenantAdmin();
         ChunkEntity chunk = getOwnedChunk(chunkId);
         requireChild(chunk);
         DocumentEntity doc = documentMapper.selectById(chunk.getDocumentId());
@@ -137,12 +146,18 @@ public class ChunkAppService {
         }
     }
 
+    private void requireTenantAdmin() {
+        if (com.rag.api.common.TenantContext.require().userType() != 1) {
+            throw BizException.forbidden("仅租户管理员可编辑切片");
+        }
+    }
+
     private ChunkEntity getOwnedChunk(long chunkId) {
         ChunkEntity chunk = chunkMapper.selectById(chunkId);
         if (chunk == null || "DELETED".equals(chunk.getStatus())) {
             throw BizException.notFound("切片不存在");
         }
-        knowledgeBaseService.getOwned(chunk.getKbId());
+        knowledgeBaseService.getAccessible(chunk.getKbId());
         return chunk;
     }
 
@@ -151,7 +166,7 @@ public class ChunkAppService {
         if (doc == null) {
             throw BizException.notFound("文档不存在");
         }
-        knowledgeBaseService.getOwned(doc.getKbId());
+        knowledgeBaseService.getAccessible(doc.getKbId());
         return doc;
     }
 
@@ -165,9 +180,12 @@ public class ChunkAppService {
         if (doc == null) {
             return;
         }
+        int updated = documentMapper.startReindexById(doc.getId());
+        if (updated == 0) {
+            throw BizException.badRequest("文档处理未结束，请稍后修改切片");
+        }
         doc.setStatus("EMBEDDING");
         doc.setProgress(0);
-        documentMapper.updateById(doc);
         PipelineTaskEntity task = new PipelineTaskEntity();
         task.setTenantId(doc.getTenantId());
         task.setKbId(doc.getKbId());
@@ -176,8 +194,15 @@ public class ChunkAppService {
         task.setStatus("PENDING");
         task.setRetryCount(0);
         taskMapper.insert(task);
-        publisher.publish(new IngestPublisher.IngestMessage(
-                task.getId(), "REINDEX", doc.getTenantId(), doc.getKbId(), doc.getId(), doc.getObjectKey(), false));
+        IngestPublisher.IngestMessage msg = new IngestPublisher.IngestMessage(
+                task.getId(), "REINDEX", doc.getTenantId(), doc.getKbId(), doc.getId(), doc.getObjectKey(), false);
+        try {
+            task.setPayload(objectMapper.writeValueAsString(msg));
+            taskMapper.updateById(task);
+        } catch (Exception e) {
+            log.warn("REINDEX 任务 payload 序列化失败 task={}: {}", task.getId(), e.getMessage());
+        }
+        publisher.publish(msg);
         log.info("REINDEX 任务已投递 doc={} task={}", doc.getId(), task.getId());
     }
 }

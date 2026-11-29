@@ -247,7 +247,7 @@ public class DocumentAppService {
     }
 
     public Page<DocumentEntity> list(long kbId, long page, long size) {
-        var kb = knowledgeBaseService.getOwned(kbId);
+        var kb = knowledgeBaseService.getAccessible(kbId);
         return documentMapper.selectPageByKbId(new Page<>(page, size), kbId, kb.getTenantId());
     }
 
@@ -302,7 +302,7 @@ public class DocumentAppService {
         if (doc == null) {
             throw BizException.notFound("文档不存在");
         }
-        knowledgeBaseService.getOwned(doc.getKbId());
+        knowledgeBaseService.getAccessible(doc.getKbId());
         return minio.presignUrl(doc.getObjectKey());
     }
 
@@ -314,7 +314,7 @@ public class DocumentAppService {
         if (doc == null) {
             throw BizException.notFound("文档不存在");
         }
-        knowledgeBaseService.getOwned(doc.getKbId());
+        knowledgeBaseService.getAccessible(doc.getKbId());
         String contentType = MediaTypeFactory.getMediaType(doc.getFileName())
                 .map(MediaType::toString)
                 .orElse(MediaType.APPLICATION_OCTET_STREAM_VALUE);
@@ -332,7 +332,7 @@ public class DocumentAppService {
         if (doc == null) {
             throw BizException.notFound("文档不存在");
         }
-        knowledgeBaseService.getOwned(doc.getKbId());
+        knowledgeBaseService.getAccessible(doc.getKbId());
         if (doc.getFileName() == null || !doc.getFileName().toLowerCase().endsWith(".doc")) {
             throw BizException.badRequest("仅 .doc 文件需要转换为 HTML 预览");
         }
@@ -397,28 +397,60 @@ public class DocumentAppService {
      */
     @Transactional
     public void delete(long documentId) {
+        TenantContext.Session s = TenantContext.require();
+        if (s.userType() != 1) {
+            throw BizException.forbidden("仅租户管理员可删除文档");
+        }
         DocumentEntity doc = documentMapper.selectById(documentId);
         if (doc == null) {
             throw BizException.notFound("文档不存在");
         }
         KnowledgeBaseEntity kb = knowledgeBaseService.getOwned(doc.getKbId());
 
-        es.deleteByDocument(kb.getEsIndex(), doc.getId());
-        try {
-            milvus.deleteByDocument(kb.getMilvusCollection(), doc.getId());
-        } catch (Exception e) {
-            // Milvus 失败不再只打印 warn：落补偿任务，由 Worker 巡检排空，避免孤儿向量长期残留
-            log.warn("Milvus 向量清理失败，已记录补偿任务 doc={} err={}", doc.getId(), e.getMessage());
-            cleanupTaskMapper.insert(buildMilvusCleanupTask(doc, e.getMessage()));
-        }
-        minio.deleteObject(doc.getObjectKey());
-        // 清理该文档派生图片（PDF 内嵌图片切片）
-        minio.deletePrefix(doc.getTenantId() + "/" + doc.getKbId() + "/derived/" + doc.getId() + "/");
+        // 先置停止标记并取消排队任务，阻断在途 Worker 继续向索引写入幽灵数据
+        documentMapper.updateStopRequestedById(doc.getId(), 1);
+        taskMapper.cancelPendingByDocumentId(doc.getId());
 
         chunkMapper.logicDeleteByDocumentId(doc.getId());
         taskMapper.logicDeleteByDocumentId(doc.getId());
         documentMapper.logicDeleteById(doc.getId());
         fileLibraryService.removeByDocument(doc.getId());
+
+        // 外部存储/索引清理放在 DB 提交后执行，避免事务回滚导致外部数据不可逆丢失；
+        // 按物理版本名（含重建期间目标版本）删除，失败写入补偿任务由 Worker 巡检排空
+        Runnable cleanupExternal = () -> {
+            java.util.List<String> esNames = physicalNames(kb.getEsIndex(), kb);
+            for (String esName : esNames) {
+                try {
+                    es.deleteByDocument(esName, doc.getId());
+                } catch (Exception e) {
+                    log.warn("ES 索引清理失败，已记录补偿任务 index={} doc={} err={}", esName, doc.getId(), e.getMessage());
+                    cleanupTaskMapper.insert(buildCleanupTask(doc, "ES", e.getMessage()));
+                }
+            }
+            java.util.List<String> milvusNames = physicalNames(kb.getMilvusCollection(), kb);
+            for (String milvusName : milvusNames) {
+                try {
+                    milvus.deleteByDocument(milvusName, doc.getId());
+                } catch (Exception e) {
+                    log.warn("Milvus 向量清理失败，已记录补偿任务 collection={} doc={} err={}", milvusName, doc.getId(), e.getMessage());
+                    cleanupTaskMapper.insert(buildCleanupTask(doc, "MILVUS", e.getMessage()));
+                }
+            }
+            minio.deleteObject(doc.getObjectKey());
+            minio.deletePrefix(doc.getTenantId() + "/" + doc.getKbId() + "/derived/" + doc.getId() + "/");
+        };
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            cleanupExternal.run();
+                        }
+                    });
+        } else {
+            cleanupExternal.run();
+        }
         log.info("文档已删除 doc={} kb={}", doc.getId(), kb.getId());
     }
 
@@ -431,12 +463,25 @@ public class DocumentAppService {
     /** 图片类（png/jpg/jpeg）Vision 切片通常几 MB，保守上限 100MB 供扫描页 OCR。 */
     private static final long MAX_IMAGE_BYTES = 100L * 1024 * 1024;
 
-    private IndexCleanupTaskEntity buildMilvusCleanupTask(DocumentEntity doc, String error) {
+    private java.util.List<String> physicalNames(String base, KnowledgeBaseEntity kb) {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        int current = kb.getIndexVersion() == null ? 0 : kb.getIndexVersion();
+        names.add(com.rag.api.infrastructure.search.IndexNames.physical(base, current));
+        if ("BUILDING".equals(kb.getIndexState()) && kb.getIndexTargetVersion() != null) {
+            String target = com.rag.api.infrastructure.search.IndexNames.physical(base, kb.getIndexTargetVersion());
+            if (!names.contains(target)) {
+                names.add(target);
+            }
+        }
+        return names;
+    }
+
+    private IndexCleanupTaskEntity buildCleanupTask(DocumentEntity doc, String target, String error) {
         IndexCleanupTaskEntity task = new IndexCleanupTaskEntity();
         task.setTenantId(doc.getTenantId());
         task.setKbId(doc.getKbId());
         task.setDocumentId(doc.getId());
-        task.setTarget("MILVUS");
+        task.setTarget(target);
         task.setStatus("PENDING");
         task.setAttempts(0);
         task.setErrorMsg(error != null && error.length() > 500 ? error.substring(0, 500) : error);

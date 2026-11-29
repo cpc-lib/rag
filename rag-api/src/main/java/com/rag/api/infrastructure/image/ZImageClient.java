@@ -138,6 +138,11 @@ public class ZImageClient {
      * WebClient 的 .uri(String) 会将其再次编码（%252F），导致 OSS 签名失效返回 403。
      */
     public byte[] download(String imageUrl) {
+        try {
+            com.rag.api.common.OutboundUrlValidator.validatePublicUrl(imageUrl, "图片下载地址");
+        } catch (IllegalArgumentException e) {
+            throw new BizException(ErrorCode.UPSTREAM, e.getMessage());
+        }
         return webClient.get().uri(URI.create(imageUrl))
                 .retrieve()
                 .bodyToMono(byte[].class)

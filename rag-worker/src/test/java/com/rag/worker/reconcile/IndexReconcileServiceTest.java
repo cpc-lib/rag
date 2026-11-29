@@ -242,6 +242,26 @@ class IndexReconcileServiceTest {
     }
 
     @Test
+    void budgetExhaustionMidDocumentDoesNotAdvanceCursor() {
+        dryRun(false);
+        KnowledgeBaseEntity kb = kb(1, "READY");
+        when(documentMapper.selectIdsByKbIdAfterId(1L, 0L, 50)).thenReturn(List.of(100L, 101L));
+        when(chunkMapper.selectChildIdsByDocumentId(100L)).thenReturn(List.of(1L));
+        when(esIndexer.listChunkIds("kb_1", 100L, 10000))
+                .thenReturn(new ChunkIdPage(List.of(1L, 999L), false, false, 2));
+        when(milvusIndexer.listChunkIds("kb_1", 100L, 10000))
+                .thenReturn(new ChunkIdPage(List.of(1L), false, false, 2));
+
+        ReconcileReport report = service.reconcileKnowledgeBase(kb, 0L, new ReconcileBudget(1, 100_000));
+
+        assertTrue(report.budgetExhausted);
+        assertEquals(0, report.documentsScanned);
+        assertEquals(0L, report.nextDocId);
+        verify(esIndexer, never()).deleteStale(anyString(), anyLong(), anyList());
+        verify(chunkMapper, never()).selectChildIdsByDocumentId(101L);
+    }
+
+    @Test
     void buildingKnowledgeBaseIsSkipped() {
         ReflectionTestUtils.setField(service, "enabled", true);
         dryRun(true);

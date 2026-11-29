@@ -277,11 +277,16 @@ public class IndexReconcileService {
                     report.budgetExhausted = true;
                     break;
                 }
+                boolean finished;
                 try {
-                    reconcileDocument(esIndex, milvusCollection, documentId, deleteAllowed, budget, report);
+                    finished = reconcileDocument(esIndex, milvusCollection, documentId, deleteAllowed, budget, report);
                 } catch (Exception e) {
                     report.errors.add("doc=" + documentId + ": " + e.getMessage());
                     abort = true;
+                    break;
+                }
+                if (!finished) {
+                    report.budgetExhausted = true;
                     break;
                 }
                 cursor = documentId;
@@ -300,8 +305,8 @@ public class IndexReconcileService {
         return report;
     }
 
-    private void reconcileDocument(String esIndex, String milvusCollection, long documentId,
-                                   boolean deleteAllowed, ReconcileBudget budget, ReconcileReport report) {
+    private boolean reconcileDocument(String esIndex, String milvusCollection, long documentId,
+                                      boolean deleteAllowed, ReconcileBudget budget, ReconcileReport report) {
         List<Long> expectedIds = chunkMapper.selectChildIdsByDocumentId(documentId);
         Set<Long> expected = expectedIds == null ? Set.of() : new HashSet<>(expectedIds);
 
@@ -309,15 +314,12 @@ public class IndexReconcileService {
         budget.spend(Math.max(1, es.calls()));
         ChunkIdPage milvus = milvusIndexer.listChunkIds(milvusCollection, documentId, maxIdsPerDoc);
         budget.spend(Math.max(1, milvus.calls()));
-        if (budget.exhausted()) {
-            return;
-        }
 
         if (es.truncated() || milvus.truncated()) {
             // 索引侧结果可能不完整，禁止据此删除
             report.truncatedDocs.add(documentId);
             report.documentsSkipped++;
-            return;
+            return true;
         }
         if (es.indexMissing()) {
             report.missingEs += expected.size();
@@ -327,7 +329,7 @@ public class IndexReconcileService {
         }
         if (es.indexMissing() && milvus.indexMissing()) {
             report.documentsSkipped++;
-            return;
+            return true;
         }
 
         List<Long> orphanEs = es.indexMissing() ? List.of() : subtract(es.ids(), expected);
@@ -341,21 +343,21 @@ public class IndexReconcileService {
             report.missingMilvus += subtract(expected, milvus.ids()).size();
         }
         if (!deleteAllowed) {
-            return;
+            return true;
         }
 
         if (!es.indexMissing()) {
             if (expected.isEmpty()) {
                 if (!es.ids().isEmpty()) {
                     if (!budget.spend(1)) {
-                        return;
+                        return false;
                     }
                     esIndexer.deleteByDocument(esIndex, documentId);
                     report.deletedEs += es.ids().size();
                 }
             } else if (!orphanEs.isEmpty()) {
                 if (!budget.spend(1)) {
-                    return;
+                    return false;
                 }
                 esIndexer.deleteStale(esIndex, documentId, expectedIds);
                 report.deletedEs += orphanEs.size();
@@ -365,19 +367,20 @@ public class IndexReconcileService {
             if (expected.isEmpty()) {
                 if (!milvus.ids().isEmpty()) {
                     if (!budget.spend(1)) {
-                        return;
+                        return false;
                     }
                     milvusIndexer.deleteByDocument(milvusCollection, documentId);
                     report.deletedMilvus += milvus.ids().size();
                 }
             } else if (!orphanMilvus.isEmpty()) {
                 if (!budget.spend(1)) {
-                    return;
+                    return false;
                 }
                 milvusIndexer.deleteStale(milvusCollection, documentId, expectedIds);
                 report.deletedMilvus += orphanMilvus.size();
             }
         }
+        return true;
     }
 
     private static List<Long> subtract(List<Long> actual, Set<Long> expected) {

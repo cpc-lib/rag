@@ -225,7 +225,14 @@ public class MilvusClientWrapper {
             client().delete(DeleteReq.builder().collectionName(collection)
                     .filter("document_id == " + documentId).build());
         } catch (Exception e) {
-            log.warn("Milvus 删除向量失败 collection={} doc={}: {}", collection, documentId, e.getMessage());
+            String msg = e.getMessage() == null ? "" : e.getMessage();
+            String lower = msg.toLowerCase();
+            if (lower.contains("not found") || lower.contains("can't find collection")
+                    || lower.contains("collection not exist")) {
+                return;
+            }
+            log.warn("Milvus 删除向量失败 collection={} doc={}: {}", collection, documentId, msg);
+            throw new BizException(ErrorCode.UPSTREAM, "Milvus 删除向量失败: " + msg);
         }
     }
 

@@ -36,7 +36,7 @@ public class KnowledgeBaseController {
 
     @GetMapping("/{id}")
     public ApiResult<KnowledgeBaseEntity> get(@PathVariable long id) {
-        return ApiResult.ok(knowledgeBaseService.getOwned(id));
+        return ApiResult.ok(knowledgeBaseService.getAccessible(id));
     }
 
     @PutMapping("/{id}")

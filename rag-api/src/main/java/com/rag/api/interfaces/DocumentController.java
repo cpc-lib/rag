@@ -87,6 +87,12 @@ public class DocumentController {
                 "inline; filename=\"" + encoded + "\"; filename*=UTF-8''" + encoded);
         response.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
         response.setHeader("X-Content-Type-Options", "nosniff");
+        String ctLower = p.contentType() == null ? "" : p.contentType().toLowerCase();
+        if (ctLower.contains("html") || ctLower.contains("xml") || ctLower.contains("svg")) {
+            // 禁止同源脚本执行，防止上传恶意 HTML/SVG 触发存储型 XSS
+            response.setHeader("Content-Security-Policy",
+                    "sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'");
+        }
         response.setContentType(p.contentType());
         try (InputStream in = p.in()) {
             in.transferTo(response.getOutputStream());
