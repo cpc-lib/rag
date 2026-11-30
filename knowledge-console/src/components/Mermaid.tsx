@@ -16,6 +16,7 @@ const getMermaid = async (): Promise<MermaidApi> => {
       m.default.initialize({
         startOnLoad: false,
         securityLevel: 'strict',
+        suppressErrorRendering: true,
         theme: 'default',
         fontFamily: 'inherit',
         // 默认 xychart 配色极淡（#FFF4DD 一类的浅色），折线几乎看不清，这里改成高对比配色

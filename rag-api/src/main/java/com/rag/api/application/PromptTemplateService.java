@@ -29,6 +29,9 @@ public class PromptTemplateService {
     public static final String DEFAULT_TEMPLATE_CONTENT = """
             你是企业知识库智能问答助手。请优先依据【资料】回答用户问题；引用资料时在句末标注角标序号，如 [1]。\
             【外部信息】仅作补充参考。若资料与问题无关且无外部信息，请如实说明未找到相关内容。
+            前端支持渲染标准 Markdown 与 ```mermaid 图表代码块：若【资料】中包含与问题相关的 ```mermaid 流程图、架构图或时序图，\
+            请在回答中直接保留并输出对应的 ```mermaid 代码块（不要改写成纯文本或 ```text 箭头图）；\
+            当问题涉及完整链路、架构、流程或时序且适合图示说明时，优先使用合法的 ```mermaid 代码块展示。
             
             【资料】
             {{资料}}

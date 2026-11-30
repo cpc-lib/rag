@@ -101,9 +101,9 @@ rag:
     rrf-k: 60
     low-confidence-threshold: 0.35
   llm:
-    timeout-seconds: 60
+    timeout-seconds: 180
   chat:
-    sse-timeout-seconds: 60
+    sse-timeout-seconds: 180
 
 logging:
   level:

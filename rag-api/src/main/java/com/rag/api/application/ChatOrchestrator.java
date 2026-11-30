@@ -54,7 +54,7 @@ public class ChatOrchestrator {
     private final ChatMessageMapper chatMessageMapper;
     private final ObjectMapper objectMapper;
 
-    @Value("${rag.llm.timeout-seconds:60}")
+    @Value("${rag.llm.timeout-seconds:180}")
     private int timeoutSeconds;
     @Value("${rag.agentic.max-rounds:3}")
     private int maxRounds;

@@ -301,16 +301,16 @@ export default function ChatPage() {
     const currentMsgId = msgId;
     const controller = new AbortController();
     abortRef.current = controller;
-    // 与后端 rag.chat.sse-timeout-seconds=60 对齐
+    // 与后端 rag.chat.sse-timeout-seconds=180 对齐
     timerRef.current = window.setTimeout(() => {
       controller.abort();
       patchMessage(currentMsgId, {
         status: 'error',
         searching: null,
-        errorMsg: '响应超时（60s），可点击「重新生成」重试',
+        errorMsg: '响应超时（180s），可点击「重新生成」重试',
       });
       setRunning(false);
-    }, 60000);
+    }, 180000);
 
     try {
       await streamChat(
@@ -570,7 +570,7 @@ export default function ChatPage() {
                               </td>
                             ),
                             code: ({ className, children }) => {
-                              const lang = /language-(\w+)/.exec(className ?? '')?.[1];
+                              const lang = /language-([\w-]+)/i.exec(className ?? '')?.[1]?.toLowerCase();
                               if (lang === 'mermaid') {
                                 return <Mermaid code={String(children).replace(/\n$/, '')} />;
                               }
@@ -581,7 +581,7 @@ export default function ChatPage() {
                                 | { props?: { className?: string } }
                                 | undefined;
                               // mermaid 代码块由 Mermaid 组件独立渲染，不套 pre
-                              if (first?.props?.className?.includes('language-mermaid')) {
+                              if (/language-mermaid/i.test(first?.props?.className ?? '')) {
                                 return <>{children}</>;
                               }
                               return (

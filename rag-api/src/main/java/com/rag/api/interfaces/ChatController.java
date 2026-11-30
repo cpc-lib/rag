@@ -42,7 +42,7 @@ public class ChatController {
     private final SseConnectionGuard sseGuard;
     private final TenantMapper tenantMapper;
 
-    @Value("${rag.chat.sse-timeout-seconds:60}")
+    @Value("${rag.chat.sse-timeout-seconds:180}")
     private int sseTimeoutSeconds;
 
     private final ExecutorService chatExecutor = new ThreadPoolExecutor(

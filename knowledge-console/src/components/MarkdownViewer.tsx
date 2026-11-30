@@ -162,7 +162,7 @@ export default function MarkdownViewer({
               <td style={{ border: '1px solid #e5e7eb', padding: '7px 12px' }}>{children}</td>
             ),
             code: ({ className, children }) => {
-              const lang = /language-(\w+)/.exec(className ?? '')?.[1];
+              const lang = /language-([\w-]+)/i.exec(className ?? '')?.[1]?.toLowerCase();
               if (lang === 'mermaid') {
                 return <Mermaid code={String(children).replace(/\n$/, '')} />;
               }
@@ -194,7 +194,7 @@ export default function MarkdownViewer({
                 | { props?: { className?: string } }
                 | undefined;
               // mermaid 代码块由 Mermaid 组件独立渲染，不套 pre
-              if (first?.props?.className?.includes('language-mermaid')) {
+              if (/language-mermaid/i.test(first?.props?.className ?? '')) {
                 return <>{children}</>;
               }
               return (

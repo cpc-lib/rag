@@ -62,7 +62,7 @@ public class LlmClient {
 
     private final ObjectMapper objectMapper;
 
-    @Value("${rag.llm.timeout-seconds:60}")
+    @Value("${rag.llm.timeout-seconds:180}")
     private int timeoutSeconds;
 
     private static final String DEFAULT_EMBED_BASE = "https://dashscope.aliyuncs.com/compatible-mode/v1";
