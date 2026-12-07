@@ -1,6 +1,7 @@
 package com.rag.worker.reconcile;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rag.api.infrastructure.graph.GraphStore;
 import com.rag.api.infrastructure.persistence.entity.DocumentEntity;
 import com.rag.api.infrastructure.persistence.entity.IndexCleanupTaskEntity;
 import com.rag.api.infrastructure.persistence.entity.KnowledgeBaseEntity;
@@ -55,6 +56,8 @@ class IndexReconcileServiceTest {
     @Mock
     private MilvusIndexer milvusIndexer;
     @Mock
+    private GraphStore graphStore;
+    @Mock
     private StringRedisTemplate redis;
     @Mock
     private ValueOperations<String, String> valueOps;
@@ -64,7 +67,7 @@ class IndexReconcileServiceTest {
     @BeforeEach
     void setUp() {
         service = new IndexReconcileService(knowledgeBaseMapper, documentMapper, chunkMapper, cleanupTaskMapper,
-                esIndexer, milvusIndexer, redis, new ObjectMapper());
+                esIndexer, milvusIndexer, graphStore, redis, new ObjectMapper());
     }
 
     private KnowledgeBaseEntity kb(long id, String state) {

@@ -40,6 +40,11 @@ public class EtcdService {
         public int maxContextTokens = 12000;
         public int rrfK = 60;
         public double lowConfidenceThreshold = 0.35;
+        public int kgMaxHops = 2;
+        public int kgSeedTopN = 5;
+        public int kgMaxTriples = 20;
+        public int kgMaxTokens = 1500;
+        public double kgRrfWeight = 1.0;
     }
 
     private final String endpoints;
@@ -62,17 +67,24 @@ public class EtcdService {
                        @Value("${rag.retrieval.max-context-tokens:12000}") int maxContextTokens,
                        @Value("${rag.retrieval.rrf-k:60}") int rrfK,
                        @Value("${rag.retrieval.low-confidence-threshold:0.35}") double threshold,
+                       @Value("${rag.retrieval.kg-max-hops:2}") int kgMaxHops,
+                       @Value("${rag.retrieval.kg-seed-top-n:5}") int kgSeedTopN,
+                       @Value("${rag.retrieval.kg-max-triples:20}") int kgMaxTriples,
+                       @Value("${rag.retrieval.kg-max-tokens:1500}") int kgMaxTokens,
+                       @Value("${rag.retrieval.kg-rrf-weight:1.0}") double kgRrfWeight,
                        ObjectMapper objectMapper) {
         this.endpoints = endpoints;
         this.enabled = enabled;
         this.objectMapper = objectMapper;
         this.defaults = defaults(vectorTopN, keywordTopN, candidateTopK, topK, finalContextTopK,
-                maxContextTokens, rrfK, threshold);
+                maxContextTokens, rrfK, threshold, kgMaxHops, kgSeedTopN, kgMaxTriples, kgMaxTokens, kgRrfWeight);
         this.retrievalConfig = defaults;
     }
 
     private RetrievalConfig defaults(int v, int k, int candidateTopK, int tk, int finalTopK,
-                                     int maxTokens, int rrf, double th) {
+                                     int maxTokens, int rrf, double th,
+                                     int kgMaxHops, int kgSeedTopN, int kgMaxTriples,
+                                     int kgMaxTokens, double kgRrfWeight) {
         RetrievalConfig c = new RetrievalConfig();
         c.vectorTopN = v;
         c.keywordTopN = k;
@@ -82,6 +94,11 @@ public class EtcdService {
         c.maxContextTokens = maxTokens;
         c.rrfK = rrf;
         c.lowConfidenceThreshold = th;
+        c.kgMaxHops = kgMaxHops;
+        c.kgSeedTopN = kgSeedTopN;
+        c.kgMaxTriples = kgMaxTriples;
+        c.kgMaxTokens = kgMaxTokens;
+        c.kgRrfWeight = kgRrfWeight;
         return c;
     }
 

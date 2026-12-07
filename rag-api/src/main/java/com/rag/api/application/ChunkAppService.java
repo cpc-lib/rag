@@ -3,6 +3,7 @@ package com.rag.api.application;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rag.api.common.BizException;
+import com.rag.api.infrastructure.graph.GraphStore;
 import com.rag.api.infrastructure.mq.IngestPublisher;
 import com.rag.api.infrastructure.persistence.entity.ChunkEntity;
 import com.rag.api.infrastructure.persistence.entity.DocumentEntity;
@@ -32,6 +33,7 @@ public class ChunkAppService {
     private final IngestPublisher publisher;
     private final ObjectStorage objectStorage;
     private final ObjectMapper objectMapper;
+    private final GraphStore graphStore;
 
     public Page<ChunkEntity> page(long documentId, long page, long size) {
         assertDocOwned(documentId);
@@ -121,6 +123,13 @@ public class ChunkAppService {
         }
         chunk.setStatus("DELETED");
         chunkMapper.updateById(chunk);
+        if (graphStore != null && graphStore.isAvailable()) {
+            try {
+                graphStore.deleteByChunk(chunk.getTenantId(), chunk.getKbId(), chunk.getId());
+            } catch (Exception e) {
+                log.warn("切片删除联动清理 Neo4j 失败 chunk={}: {}", chunk.getId(), e.getMessage());
+            }
+        }
         enqueueReindex(doc);
     }
 

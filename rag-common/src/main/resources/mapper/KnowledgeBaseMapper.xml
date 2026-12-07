@@ -3,7 +3,7 @@
 <mapper namespace="com.rag.api.infrastructure.persistence.mapper.KnowledgeBaseMapper">
 
     <sql id="Base_Column_List">
-        id, tenant_id, name, description, milvus_collection, es_index, chunk_size, chunk_overlap, parent_chunk_size, child_chunk_size, child_overlap, chunk_strategy, separators, index_version, index_state, index_target_version, deleted
+        id, tenant_id, name, description, milvus_collection, es_index, chunk_size, chunk_overlap, parent_chunk_size, child_chunk_size, child_overlap, chunk_strategy, separators, index_version, index_state, index_target_version, kg_enabled, kg_entity_types, kg_status, deleted
     </sql>
 
     <select id="selectById" resultType="com.rag.api.infrastructure.persistence.entity.KnowledgeBaseEntity">
@@ -30,6 +30,9 @@
             <if test="indexVersion != null">index_version,</if>
             <if test="indexState != null">index_state,</if>
             <if test="indexTargetVersion != null">index_target_version,</if>
+            <if test="kgEnabled != null">kg_enabled,</if>
+            <if test="kgEntityTypes != null">kg_entity_types,</if>
+            <if test="kgStatus != null">kg_status,</if>
             <if test="deleted != null">deleted,</if>
         </trim>
         <trim prefix="VALUES (" suffix=")" suffixOverrides=",">
@@ -48,6 +51,9 @@
             <if test="indexVersion != null">#{indexVersion},</if>
             <if test="indexState != null">#{indexState},</if>
             <if test="indexTargetVersion != null">#{indexTargetVersion},</if>
+            <if test="kgEnabled != null">#{kgEnabled},</if>
+            <if test="kgEntityTypes != null">#{kgEntityTypes},</if>
+            <if test="kgStatus != null">#{kgStatus},</if>
             <if test="deleted != null">#{deleted},</if>
         </trim>
     </insert>
@@ -70,6 +76,9 @@
             <if test="indexVersion != null">index_version = #{indexVersion},</if>
             <if test="indexState != null">index_state = #{indexState},</if>
             <if test="indexTargetVersion != null">index_target_version = #{indexTargetVersion},</if>
+            <if test="kgEnabled != null">kg_enabled = #{kgEnabled},</if>
+            <if test="kgEntityTypes != null">kg_entity_types = #{kgEntityTypes},</if>
+            <if test="kgStatus != null">kg_status = #{kgStatus},</if>
             <if test="deleted != null">deleted = #{deleted},</if>
         </set>
         WHERE deleted = 0 AND id = #{id}
@@ -119,6 +128,18 @@
     <update id="resetIndexState">
         UPDATE knowledge_base
         SET index_state = 'IDLE', index_target_version = NULL
+        WHERE deleted = 0 AND id = #{id}
+    </update>
+
+    <update id="markKgBuilding">
+        UPDATE knowledge_base
+        SET kg_status = 'BUILDING'
+        WHERE deleted = 0 AND id = #{id} AND kg_status &lt;&gt; 'BUILDING'
+    </update>
+
+    <update id="updateKgStatus">
+        UPDATE knowledge_base
+        SET kg_status = #{kgStatus}
         WHERE deleted = 0 AND id = #{id}
     </update>
 

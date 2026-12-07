@@ -4,6 +4,7 @@ import com.rag.api.common.BizException;
 import com.rag.api.common.ErrorCode;
 import com.rag.api.common.TenantContext;
 import com.rag.api.infrastructure.etcd.EtcdService;
+import com.rag.api.infrastructure.graph.GraphModels;
 import com.rag.api.infrastructure.llm.LlmClient;
 import com.rag.api.infrastructure.llm.RerankClient;
 import com.rag.api.infrastructure.persistence.entity.ChunkEntity;
@@ -59,7 +60,14 @@ public class RetrievalService {
 
     /** vectorAvailable / keywordAvailable 表示各召回通道本次是否真正执行成功，用于降级观测。 */
     public record RetrievalResult(List<Citation> citations, double bestVectorScore,
-                                  boolean vectorAvailable, boolean keywordAvailable) {
+                                  boolean vectorAvailable, boolean keywordAvailable,
+                                  boolean graphAvailable, List<GraphModels.GraphEntity> graphNodes,
+                                  List<GraphModels.GraphRelation> graphEdges, String graphContext) {
+        public RetrievalResult(List<Citation> citations, double bestVectorScore,
+                               boolean vectorAvailable, boolean keywordAvailable) {
+            this(citations, bestVectorScore, vectorAvailable, keywordAvailable,
+                    false, List.of(), List.of(), "");
+        }
         public boolean degraded() {
             return !vectorAvailable || !keywordAvailable;
         }
@@ -76,6 +84,7 @@ public class RetrievalService {
     private final ObjectStorage minio;
     private final EtcdService etcdService;
     private final MeterRegistry meterRegistry;
+    private final KgRetrievalService kgRetrievalService;
 
     public RetrievalResult retrieve(TenantContext.Session session, long kbId, String question) {
         return retrieve(session, kbId, question, List.of());
@@ -87,6 +96,11 @@ public class RetrievalService {
      */
     public RetrievalResult retrieve(TenantContext.Session session, long kbId, String question,
                                     List<String> extraQueries) {
+        return retrieve(session, kbId, question, extraQueries, List.of());
+    }
+
+    public RetrievalResult retrieve(TenantContext.Session session, long kbId, String question,
+                                    List<String> extraQueries, List<String> queryEntities) {
         long retrievalStart = System.currentTimeMillis();
         KnowledgeBaseEntity kb = kbMapper.selectById(kbId);
         if (kb == null) {
@@ -190,6 +204,14 @@ public class RetrievalService {
         List<Long> keywordIds = distinct(keywordLists);
         List<List<Long>> rankedLists = new ArrayList<>(vectorLists);
         rankedLists.addAll(keywordLists);
+        // 2.5 知识图谱通道（仅当知识库开启 kg_enabled=1 时激活，失败静默降级）
+        KgRetrievalService.KgOutcome kgOutcome = (kb.getKgEnabled() != null && kb.getKgEnabled() == 1
+                && kgRetrievalService != null)
+                ? kgRetrievalService.retrieve(kb.getTenantId(), kbId, question, queryEntities, rc)
+                : KgRetrievalService.KgOutcome.unavailable();
+        if (!kgOutcome.chunkIds().isEmpty()) {
+            rankedLists.add(kgOutcome.chunkIds());
+        }
         Map<Long, Double> rrf = rrfScores(rankedLists, rc.rrfK);
         Set<Long> vectorIdSet = new HashSet<>(vectorIds);
         long overlap = keywordIds.stream().filter(vectorIdSet::contains).count();
@@ -247,12 +269,14 @@ public class RetrievalService {
                 .filter(d -> d.getStatus() == null || "READY".equals(d.getStatus()))
                 .collect(Collectors.toMap(DocumentEntity::getId, Function.identity()));
 
+        int graphTokens = kgOutcome.graphContext().isBlank() ? 0 : countTokens(kgOutcome.graphContext());
+        int chunkTokenBudget = Math.max(2000, rc.maxContextTokens - graphTokens);
         List<Citation> citations = new ArrayList<>();
         int seq = 1;
         int usedTokens = 0;
         Set<Long> citedUnits = new HashSet<>();
         for (Long id : topIds) {
-            if (citations.size() >= rc.finalContextTopK || usedTokens >= rc.maxContextTokens) {
+            if (citations.size() >= rc.finalContextTopK || usedTokens >= chunkTokenBudget) {
                 break;
             }
             ChunkEntity child = chunks.get(id);
@@ -291,7 +315,7 @@ public class RetrievalService {
                     minio.presignUrl(doc.getObjectKey()),
                     unitContent, child.getBbox(), child.getSourceId(), child.getBlockType(),
                     imageUrl(child));
-            int remaining = rc.maxContextTokens - usedTokens;
+            int remaining = chunkTokenBudget - usedTokens;
             if (countTokens(citation.material()) > remaining && unit != child) {
                 citation = new Citation(seq, id, null, child.getDocumentId(), citation.documentName(),
                         citation.page(), sectionPath, child.getContentType(), citation.previewUrl(),
@@ -320,7 +344,7 @@ public class RetrievalService {
             usedTokens += citationTokens;
             seq++;
         }
-        RetrievalResult result = new RetrievalResult(citations, bestScore, vectorAvailable, keywordAvailable);
+        RetrievalResult result = new RetrievalResult(citations, bestScore, vectorAvailable, keywordAvailable, kgOutcome.available(), kgOutcome.nodes(), kgOutcome.edges(), kgOutcome.graphContext());
         recordMetrics(result, System.currentTimeMillis() - retrievalStart);
         return result;
     }

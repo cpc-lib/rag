@@ -4,6 +4,7 @@ import {
   App,
   Button,
   Card,
+  Collapse,
   Empty,
   Input,
   Popconfirm,
@@ -20,6 +21,7 @@ import {
   PaperClipOutlined,
   PlusOutlined,
   CloseOutlined,
+  ApartmentOutlined,
 } from '@ant-design/icons';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -35,6 +37,7 @@ import type {
   Citation,
   ChatSession,
   ChatSessionDetail,
+  KgRelation,
   KnowledgeBase,
   PromptTemplate,
 } from '../api/types';
@@ -44,6 +47,7 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
   citations: Citation[];
+  graphEdges?: KgRelation[];
   status: 'streaming' | 'done' | 'error';
   searching: string | null;
   errorMsg?: string;
@@ -332,7 +336,11 @@ export default function ChatPage() {
             patchMessage(currentMsgId, { searching: hint });
           },
           onSearchResult: (d) => {
-            patchMessage(currentMsgId, { citations: d.citations, searching: '正在生成回答…' });
+            patchMessage(currentMsgId, {
+              citations: d.citations,
+              graphEdges: d.graphEdges ?? [],
+              searching: '正在生成回答…',
+            });
           },
           onMessage: (d) => {
             setMessages((prev) =>
@@ -617,6 +625,42 @@ export default function ChatPage() {
                     <Spin size="small" />
                     <Typography.Text type="secondary">{m.searching}</Typography.Text>
                   </Space>
+                )}
+
+                {/* 知识图谱关联路径（命中 Neo4j 子图时折叠展示） */}
+                {m.role === 'assistant' && m.graphEdges && m.graphEdges.length > 0 && (
+                  <div style={{ marginTop: 10 }}>
+                    <Collapse
+                      size="small"
+                      items={[
+                        {
+                          key: 'kg',
+                          label: (
+                            <Space size={6}>
+                              <ApartmentOutlined style={{ color: '#722ed1' }} />
+                              <span>知识图谱关联（{m.graphEdges.length} 条关系）</span>
+                            </Space>
+                          ),
+                          children: (
+                            <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                              {m.graphEdges.map((e) => (
+                                <div key={e.uid} style={{ fontSize: 12 }}>
+                                  <b>{e.sourceName}</b>{' '}
+                                  <Tag color="purple" style={{ marginInline: 2 }}>
+                                    {e.relationType}
+                                  </Tag>{' '}
+                                  <b>{e.targetName}</b>
+                                  {e.description ? (
+                                    <Typography.Text type="secondary"> — {e.description}</Typography.Text>
+                                  ) : null}
+                                </div>
+                              ))}
+                            </Space>
+                          ),
+                        },
+                      ]}
+                    />
+                  </div>
                 )}
 
                 {/* 引用来源（search_result 提前渲染，spec 5.2） */}

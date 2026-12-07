@@ -2,6 +2,7 @@ package com.rag.worker.pipeline;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.rag.worker.infrastructure.llm.EmbeddingClient;
+import com.rag.api.infrastructure.graph.GraphStore;
 import com.rag.api.infrastructure.persistence.entity.ChunkEntity;
 import com.rag.api.infrastructure.persistence.entity.DocumentEntity;
 import com.rag.api.infrastructure.persistence.entity.KnowledgeBaseEntity;
@@ -23,6 +24,7 @@ import com.rag.worker.pipeline.chunk.ChunkStrategy;
 import com.rag.worker.pipeline.chunk.ChunkStrategyRouter;
 import com.rag.worker.pipeline.chunk.PlannedChild;
 import com.rag.worker.pipeline.image.ImageAssetService;
+import com.rag.worker.pipeline.kg.KgExtractService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -49,6 +51,7 @@ public class PipelineProcessor {
 
     private static final String VISION = "VISION";
     private static final String EMBEDDING = "EMBEDDING";
+    private static final String CHAT = "CHAT";
 
     private final ParseService parseService;
     private final ImageAssetService imageAssetService;
@@ -64,6 +67,9 @@ public class PipelineProcessor {
     private final ObjectMapper objectMapper;
     private final DocProgressPublisher docProgressPublisher;
     private final org.springframework.transaction.support.TransactionTemplate transactionTemplate;
+    private final KgExtractService kgExtractService;
+    private final GraphStore graphStore;
+    private final RetryPublisher retryPublisher;
 
     public void process(RetryPublisher.IngestMessage msg, PipelineTaskEntity task) {
         long startedAt = System.currentTimeMillis();
@@ -73,6 +79,21 @@ public class PipelineProcessor {
         KnowledgeBaseEntity kb = kbMapper.selectById(msg.kbId());
         if (kb == null) {
             throw new IllegalStateException("知识库不存在: " + msg.kbId());
+        }
+        // 知识图谱任务依赖 CHAT 模型而非 EMBEDDING，单独分支处理
+        if ("KG_EXTRACT".equalsIgnoreCase(msg.type())) {
+            kgExtractFlow(msg, kb);
+            task.setStatus("SUCCESS");
+            log.info("文档知识图谱抽取完成 task={} doc={} costMs={}",
+                    msg.taskId(), msg.documentId(), System.currentTimeMillis() - startedAt);
+            return;
+        }
+        if ("REBUILD_KG".equalsIgnoreCase(msg.type())) {
+            rebuildKgFlow(kb);
+            task.setStatus("SUCCESS");
+            log.info("知识库知识图谱重建完成 task={} kb={} costMs={}",
+                    msg.taskId(), msg.kbId(), System.currentTimeMillis() - startedAt);
+            return;
         }
         ModelEntity embedding = findEnabled(msg.tenantId(), EMBEDDING);
         if (embedding == null) {
@@ -161,6 +182,96 @@ public class PipelineProcessor {
 
         setStage(doc, "READY", 100);
         log.info("文档处理完成 doc={} resume={}", doc.getId(), resume);
+        enqueueKgExtractIfEnabled(doc, kb);
+    }
+
+    /** 知识库开启图谱时，文档 READY 后异步投递 KG_EXTRACT 任务，不阻塞文档上线。 */
+    private void enqueueKgExtractIfEnabled(DocumentEntity doc, KnowledgeBaseEntity kb) {
+        if (kb.getKgEnabled() == null || kb.getKgEnabled() != 1) {
+            return;
+        }
+        try {
+            PipelineTaskEntity kgTask = new PipelineTaskEntity();
+            kgTask.setTenantId(doc.getTenantId());
+            kgTask.setKbId(kb.getId());
+            kgTask.setDocumentId(doc.getId());
+            kgTask.setType("KG_EXTRACT");
+            kgTask.setStatus("PENDING");
+            kgTask.setRetryCount(0);
+            taskMapper.insert(kgTask);
+            documentMapper.updateKgStatusById(doc.getId(), "PENDING", null);
+            RetryPublisher.IngestMessage kgMsg = new RetryPublisher.IngestMessage(
+                    kgTask.getId(), "KG_EXTRACT", doc.getTenantId(), kb.getId(),
+                    doc.getId(), doc.getObjectKey(), false);
+            retryPublisher.publishRetry(kgMsg, 0);
+            log.info("已异步投递图谱抽取任务 task={} doc={} kb={}", kgTask.getId(), doc.getId(), kb.getId());
+        } catch (Exception e) {
+            log.warn("自动投递图谱抽取任务失败（不影响文档 READY）doc={}: {}", doc.getId(), e.getMessage());
+            documentMapper.updateKgStatusById(doc.getId(), "FAILED", "自动投递失败: " + e.getMessage());
+        }
+    }
+
+    private void kgExtractFlow(RetryPublisher.IngestMessage msg, KnowledgeBaseEntity kb) {
+        DocumentEntity doc = documentMapper.selectById(msg.documentId());
+        if (doc == null) {
+            log.info("文档已删除，跳过图谱抽取 doc={}", msg.documentId());
+            return;
+        }
+        ModelEntity chat = findEnabled(msg.tenantId(), CHAT);
+        if (chat == null || chat.getBaseUrl() == null || chat.getModel() == null) {
+            documentMapper.updateKgStatusById(doc.getId(), "SKIPPED", "租户未启用对话(CHAT)模型，跳过图谱抽取");
+            log.warn("租户未启用 CHAT 模型，跳过文档图谱抽取 doc={} tenant={}", doc.getId(), msg.tenantId());
+            return;
+        }
+        documentMapper.updateKgStatusById(doc.getId(), "EXTRACTING", null);
+        KgExtractService.ExtractSummary summary = kgExtractService.extractDocument(doc, kb, chat);
+        String warn = summary.failedBatches() > 0
+                ? "部分批次抽取失败(" + summary.failedBatches() + "/" + summary.batchCount() + ")"
+                : null;
+        documentMapper.updateKgStatusById(doc.getId(), "READY", warn);
+        if (!"BUILDING".equalsIgnoreCase(kb.getKgStatus())) {
+            kbMapper.updateKgStatus(kb.getId(), "READY");
+        }
+        log.info("文档图谱落库完成 doc={} batches={} failed={} entities={} relations={}",
+                doc.getId(), summary.batchCount(), summary.failedBatches(),
+                summary.entityCount(), summary.relationCount());
+    }
+
+    private void rebuildKgFlow(KnowledgeBaseEntity kb) {
+        ModelEntity chat = findEnabled(kb.getTenantId(), CHAT);
+        if (chat == null || chat.getBaseUrl() == null || chat.getModel() == null) {
+            kbMapper.updateKgStatus(kb.getId(), "FAILED");
+            throw new NonRetryableException("租户未启用对话(CHAT)模型，无法构建知识图谱");
+        }
+        if (!graphStore.isAvailable()) {
+            throw new IllegalStateException("知识图谱服务（Neo4j）暂不可用");
+        }
+        kbMapper.updateKgStatus(kb.getId(), "BUILDING");
+        List<Long> docIds = documentMapper.selectIdsByKbId(kb.getId());
+        int ok = 0;
+        int failed = 0;
+        for (Long docId : docIds) {
+            DocumentEntity doc = documentMapper.selectById(docId);
+            if (doc == null || !"READY".equalsIgnoreCase(doc.getStatus())) {
+                continue;
+            }
+            try {
+                documentMapper.updateKgStatusById(docId, "EXTRACTING", null);
+                KgExtractService.ExtractSummary s = kgExtractService.extractDocument(doc, kb, chat);
+                String warn = s.failedBatches() > 0
+                        ? "部分批次抽取失败(" + s.failedBatches() + "/" + s.batchCount() + ")"
+                        : null;
+                documentMapper.updateKgStatusById(docId, "READY", warn);
+                ok++;
+            } catch (Exception e) {
+                failed++;
+                documentMapper.updateKgStatusById(docId, "FAILED",
+                        e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+                log.warn("重建图谱单文档失败（继续下一篇）kb={} doc={}: {}", kb.getId(), docId, e.getMessage());
+            }
+        }
+        kbMapper.updateKgStatus(kb.getId(), failed > 0 && ok == 0 ? "FAILED" : "READY");
+        log.info("知识库图谱重建结束 kb={} ok={} failed={}", kb.getId(), ok, failed);
     }
 
     /** 该文档是否已有有效切片（断点续跑判定依据）。 */

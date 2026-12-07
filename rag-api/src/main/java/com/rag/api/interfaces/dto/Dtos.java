@@ -1,6 +1,7 @@
 package com.rag.api.interfaces.dto;
 
 import com.rag.api.application.RetrievalService;
+import com.rag.api.infrastructure.graph.GraphModels;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Positive;
@@ -103,13 +104,46 @@ public final class Dtos {
     public record KbCreateReq(@NotBlank String name, String description,
                               Integer parentChunkSize, Integer childChunkSize, Integer childOverlap,
                               String chunkStrategy,
-                              java.util.List<String> separators) {
+                              java.util.List<String> separators,
+                              Boolean kgEnabled,
+                              java.util.List<String> kgEntityTypes) {
     }
 
     public record KbUpdateReq(String name, String description,
                               Integer parentChunkSize, Integer childChunkSize, Integer childOverlap,
                               String chunkStrategy,
-                              java.util.List<String> separators) {
+                              java.util.List<String> separators,
+                              Boolean kgEnabled,
+                              java.util.List<String> kgEntityTypes) {
+    }
+
+    public record KgStatsView(boolean kgEnabled, String kgStatus, boolean neo4jAvailable,
+                              long entityCount, long relationCount,
+                              long readyDocs, long pendingDocs, long extractingDocs,
+                              long failedDocs, long skippedDocs) {
+    }
+
+    public record KgGraphView(List<GraphModels.GraphEntity> nodes,
+                              List<GraphModels.GraphRelation> edges) {
+    }
+
+    public record KgEntityReq(@NotBlank String name, String entityType,
+                              String description, List<String> aliases) {
+    }
+
+    public record KgEntityUpdateReq(String name, String entityType,
+                                    String description, List<String> aliases) {
+    }
+
+    public record KgRelationReq(@NotBlank String sourceUid, @NotBlank String targetUid,
+                                @NotBlank String relationType, String description, Double weight) {
+    }
+
+    public record KgEvidenceView(long documentId, String documentName, long chunkId,
+                                 int page, String excerpt, String content) {
+    }
+
+    public record KgTaskView(long taskId, String type) {
     }
 
     public record ChunkCreateReq(@NotNull Long documentId, @NotBlank String content, Integer page,

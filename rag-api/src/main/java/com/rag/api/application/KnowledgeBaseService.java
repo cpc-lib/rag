@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rag.api.common.BizException;
 import com.rag.api.common.ErrorCode;
 import com.rag.api.common.TenantContext;
+import com.rag.api.infrastructure.graph.GraphStore;
 import com.rag.api.infrastructure.persistence.entity.ChunkEntity;
 import com.rag.api.infrastructure.persistence.entity.DocumentEntity;
 import com.rag.api.infrastructure.persistence.entity.KnowledgeBaseEntity;
@@ -46,6 +47,7 @@ public class KnowledgeBaseService {
     private final FileLibraryService fileLibraryService;
     private final PipelineTaskMapper pipelineTaskMapper;
     private final IngestPublisher publisher;
+    private final GraphStore graphStore;
 
     public KnowledgeBaseEntity create(Dtos.KbCreateReq req) {
         TenantContext.Session s = TenantContext.require();
@@ -62,6 +64,9 @@ public class KnowledgeBaseService {
         kb.setChildOverlap(req.childOverlap() == null ? 80 : req.childOverlap());
         kb.setChunkStrategy(normalizeStrategy(req.chunkStrategy()));
         kb.setSeparators(toSeparatorsJson(req.separators()));
+        kb.setKgEnabled(Boolean.TRUE.equals(req.kgEnabled()) ? 1 : 0);
+        kb.setKgEntityTypes(toEntityTypesJson(req.kgEntityTypes()));
+        kb.setKgStatus("IDLE");
         kbMapper.insert(kb);
         kb.setMilvusCollection("kb_" + kb.getId());
         kb.setEsIndex("kb_" + kb.getId());
@@ -122,6 +127,12 @@ public class KnowledgeBaseService {
         if (req.separators() != null && !req.separators().isEmpty()) {
             kb.setSeparators(toSeparatorsJson(req.separators()));
         }
+        if (req.kgEnabled() != null) {
+            kb.setKgEnabled(req.kgEnabled() ? 1 : 0);
+        }
+        if (req.kgEntityTypes() != null) {
+            kb.setKgEntityTypes(toEntityTypesJson(req.kgEntityTypes()));
+        }
         kbMapper.updateById(kb);
         return kb;
     }
@@ -148,7 +159,34 @@ public class KnowledgeBaseService {
                 kb.getIndexVersion(), kb.getIndexTargetVersion());
         es.deleteAcrossVersions(kb.getEsIndex(),
                 kb.getIndexVersion(), kb.getIndexTargetVersion());
+        if (graphStore != null && graphStore.isAvailable()) {
+            try {
+                graphStore.deleteByKb(kb.getTenantId(), kbId);
+            } catch (Exception e) {
+                log.warn("知识库 Neo4j 图谱清理失败 kb={}: {}", kbId, e.getMessage());
+            }
+        }
         kbMapper.logicDeleteById(kbId);
+    }
+
+    private String toEntityTypesJson(List<String> types) {
+        if (types == null || types.isEmpty()) {
+            return null;
+        }
+        List<String> clean = types.stream()
+                .filter(s -> s != null && !s.isBlank())
+                .map(String::trim)
+                .distinct()
+                .limit(20)
+                .toList();
+        if (clean.isEmpty()) {
+            return null;
+        }
+        try {
+            return objectMapper.writeValueAsString(clean);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /**

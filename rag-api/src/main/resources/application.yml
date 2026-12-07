@@ -4,6 +4,9 @@ server:
 spring:
   application:
     name: rag-api
+  # 知识图谱使用 rag-common 的 GraphStore（rag.neo4j.*）；排除 Boot 自带的 spring.neo4j.* 驱动与健康检查
+  autoconfigure:
+    exclude: org.springframework.boot.autoconfigure.neo4j.Neo4jAutoConfiguration
   datasource:
     url: jdbc:mysql://${MYSQL_HOST:127.0.0.1}:${MYSQL_PORT:3306}/${MYSQL_DB:rag}?serverTimezone=Asia/Shanghai&useUnicode=true&characterEncoding=UTF-8&useSSL=false&allowPublicKeyRetrieval=true
     username: ${MYSQL_USER:root}
@@ -81,6 +84,15 @@ rag:
   milvus:
     host: ${MIDDLEWARE_HOST:127.0.0.1}
     port: ${MILVUS_PORT:19530}
+  neo4j:
+    enabled: ${NEO4J_ENABLED:true}
+    uri: bolt://${NEO4J_HOST:${MIDDLEWARE_HOST:127.0.0.1}}:${NEO4J_PORT:7687}
+    username: ${NEO4J_USER:neo4j}
+    password: ${NEO4J_PASSWORD:rag123456}
+    database: ${NEO4J_DATABASE:neo4j}
+    connection-timeout-seconds: 5
+    query-timeout-seconds: 5
+    max-connection-pool-size: 32
   etcd:
     endpoints: http://${MIDDLEWARE_HOST:127.0.0.1}:${ETCD_PORT:2379}
     enabled: true
@@ -100,6 +112,11 @@ rag:
     max-context-tokens: 12000
     rrf-k: 60
     low-confidence-threshold: 0.35
+    kg-max-hops: 2
+    kg-seed-top-n: 5
+    kg-max-triples: 20
+    kg-max-tokens: 1500
+    kg-rrf-weight: 1.0
   llm:
     timeout-seconds: 180
   chat:

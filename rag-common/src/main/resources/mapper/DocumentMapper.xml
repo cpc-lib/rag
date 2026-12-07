@@ -3,7 +3,7 @@
 <mapper namespace="com.rag.api.infrastructure.persistence.mapper.DocumentMapper">
 
     <sql id="Base_Column_List">
-        id, kb_id, tenant_id, file_name, object_key, file_size, sha256, mime_type, status, progress, page_count, warning, error_msg, stop_requested, deleted
+        id, kb_id, tenant_id, file_name, object_key, file_size, sha256, mime_type, status, progress, page_count, warning, error_msg, stop_requested, kg_status, kg_error, deleted
     </sql>
 
     <select id="selectById" resultType="com.rag.api.infrastructure.persistence.entity.DocumentEntity">
@@ -28,6 +28,8 @@
             <if test="warning != null">warning,</if>
             <if test="errorMsg != null">error_msg,</if>
             <if test="stopRequested != null">stop_requested,</if>
+            <if test="kgStatus != null">kg_status,</if>
+            <if test="kgError != null">kg_error,</if>
             <if test="deleted != null">deleted,</if>
         </trim>
         <trim prefix="VALUES (" suffix=")" suffixOverrides=",">
@@ -44,6 +46,8 @@
             <if test="warning != null">#{warning},</if>
             <if test="errorMsg != null">#{errorMsg},</if>
             <if test="stopRequested != null">#{stopRequested},</if>
+            <if test="kgStatus != null">#{kgStatus},</if>
+            <if test="kgError != null">#{kgError},</if>
             <if test="deleted != null">#{deleted},</if>
         </trim>
     </insert>
@@ -64,6 +68,8 @@
             <if test="warning != null">warning = #{warning},</if>
             <if test="errorMsg != null">error_msg = #{errorMsg},</if>
             <if test="stopRequested != null">stop_requested = #{stopRequested},</if>
+            <if test="kgStatus != null">kg_status = #{kgStatus},</if>
+            <if test="kgError != null">kg_error = #{kgError},</if>
             <if test="deleted != null">deleted = #{deleted},</if>
         </set>
         WHERE deleted = 0 AND id = #{id}
@@ -148,5 +154,18 @@
     <update id="logicDeleteByKbId">
         UPDATE document SET deleted = 1 WHERE deleted = 0 AND kb_id = #{kbId}
     </update>
+
+    <update id="updateKgStatusById">
+        UPDATE document
+        SET kg_status = #{kgStatus}, kg_error = #{kgError}
+        WHERE deleted = 0 AND id = #{id}
+    </update>
+
+    <select id="countKgStatusByKbId" resultType="java.util.HashMap">
+        SELECT COALESCE(kg_status, 'NONE') AS kgStatus, COUNT(*) AS cnt
+        FROM document
+        WHERE deleted = 0 AND tenant_id = #{tenantId} AND kb_id = #{kbId}
+        GROUP BY COALESCE(kg_status, 'NONE')
+    </select>
 
 </mapper>

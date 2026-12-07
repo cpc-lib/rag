@@ -20,7 +20,7 @@
 ### 2.1 中间件（根目录 docker-compose.yml）
 
 ```bash
-docker compose up -d mysql redis rustfs rustfs-init rabbitmq etcd elasticsearch milvus
+docker compose up -d mysql redis rustfs rustfs-init rabbitmq etcd elasticsearch milvus neo4j
 ```
 
 MySQL 8.4 / Redis 7.4 / RustFS（9000 S3 API + 9001 控制台，S3 兼容对象存储，替代 MinIO）/ etcd 3.5 / ES 8.14 / Milvus 2.5 standalone。桶由 `rustfs-init`（amazon/aws-cli）自动建：`rag-files`（业务）、`a-bucket`（Milvus）。Milvus 的 `MINIO_ADDRESS/MINIO_ACCESS_KEY_ID/...` 是 Milvus 自身固定的变量名，指向 RustFS。

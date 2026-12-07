@@ -155,6 +155,27 @@ services:
       timeout: 10s
       retries: 20
 
+  # Neo4j：知识图谱存储与多跳检索（7474 浏览器控制台，7687 Bolt 协议）
+  neo4j:
+    image: neo4j:5.26-community
+    container_name: rag-neo4j
+    restart: unless-stopped
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-rag123456}
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 1g
+      NEO4J_server_memory_pagecache_size: 512m
+      TZ: Asia/Shanghai
+    ports:
+      - "${NEO4J_HTTP_PORT:-7474}:7474"
+      - "${NEO4J_PORT:-7687}:7687"
+    volumes:
+      - neo4j-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 12
 volumes:
   mysql-data: {}
   redis-data: {}
@@ -163,3 +184,4 @@ volumes:
   es-data: {}
   milvus-data: {}
   rabbitmq-data: {}
+  neo4j-data: {}

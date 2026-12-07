@@ -9,6 +9,7 @@ import {
   Popconfirm,
   Select,
   Space,
+  Switch,
   Table,
   Tag,
   Typography,
@@ -88,6 +89,8 @@ export default function KnowledgeBasesPage() {
       childOverlap: v.childOverlap,
       chunkStrategy: v.chunkStrategy,
       separators: v.separatorsText ? textToSeparators(v.separatorsText) : undefined,
+      kgEnabled: Boolean(v.kgEnabled),
+      kgEntityTypes: Array.isArray(v.kgEntityTypes) && v.kgEntityTypes.length > 0 ? v.kgEntityTypes : undefined,
     };
     setSaving(true);
     try {
@@ -111,6 +114,14 @@ export default function KnowledgeBasesPage() {
       childOverlap: kb.childOverlap ?? 80,
       chunkStrategy: kb.chunkStrategy ?? 'AUTO',
       separatorsText: separatorsToText(kb.separators),
+      kgEnabled: kb.kgEnabled === 1,
+      kgEntityTypes: (() => {
+        try {
+          return kb.kgEntityTypes ? (JSON.parse(kb.kgEntityTypes) as string[]) : [];
+        } catch {
+          return [];
+        }
+      })(),
     });
   };
 
@@ -127,6 +138,8 @@ export default function KnowledgeBasesPage() {
         childOverlap: v.childOverlap,
         chunkStrategy: v.chunkStrategy,
         separators: textToSeparators(v.separatorsText ?? ''),
+        kgEnabled: Boolean(v.kgEnabled),
+        kgEntityTypes: Array.isArray(v.kgEntityTypes) ? v.kgEntityTypes : [],
       });
       message.success('已保存（切片策略将在下次解析/重建时生效）');
       setEditTarget(null);
@@ -180,12 +193,16 @@ export default function KnowledgeBasesPage() {
     {
       title: '索引状态',
       width: 150,
-      render: (_: unknown, r: KnowledgeBase) =>
-        r.indexState === 'BUILDING' ? (
-          <Tag color="processing">重建中 → v{r.indexTargetVersion}</Tag>
-        ) : (
-          <Tag color="success">v{r.indexVersion ?? 0} 正常</Tag>
-        ),
+      render: (_: unknown, r: KnowledgeBase) => (
+        <Space size={4} wrap>
+          {r.indexState === 'BUILDING' ? (
+            <Tag color="processing">重建中 → v{r.indexTargetVersion}</Tag>
+          ) : (
+            <Tag color="success">v{r.indexVersion ?? 0} 正常</Tag>
+          )}
+          {r.kgEnabled === 1 && <Tag color="purple">知识图谱</Tag>}
+        </Space>
+      ),
     },
     {
       title: '操作',
@@ -262,6 +279,20 @@ export default function KnowledgeBasesPage() {
         tooltip="递归切片：依次尝试分隔符，最后按 token 硬切"
       >
         <Input.TextArea rows={4} placeholder={'\n\n\n\n。\n？\n！'} />
+      </Form.Item>
+      <Form.Item
+        name="kgEnabled"
+        label="启用知识图谱（Neo4j GraphRAG）"
+        valuePropName="checked"
+        tooltip="开启后，文档索引完成将自动调用对话模型异步抽取实体与关系，问答时启用三路混合检索"
+      >
+        <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+      </Form.Item>
+      <Form.Item
+        name="kgEntityTypes"
+        label="自定义实体类型（留空使用默认：人物/组织/产品/系统/概念/文档/事件/指标）"
+      >
+        <Select mode="tags" tokenSeparators={[',', '，']} placeholder="输入后回车添加实体类型" />
       </Form.Item>
     </>
   );

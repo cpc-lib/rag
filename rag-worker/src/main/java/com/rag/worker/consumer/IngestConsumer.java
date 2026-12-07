@@ -124,12 +124,7 @@ public class IngestConsumer {
             task.setStatus("FAILED");
             task.setErrorMsg(abbreviate(error));
             taskMapper.updateById(task);
-            DocumentEntity doc = documentMapper.selectById(msg.documentId());
-            if (doc != null) {
-                doc.setStatus("FAILED");
-                doc.setErrorMsg(abbreviate(error));
-                documentMapper.updateById(doc);
-            }
+            markFailedByTaskType(msg, error);
             resetKbIndexState(msg);
             log.error("任务不可重试，已置 FAILED task={} doc={} errorCode=NON_RETRYABLE reason={}",
                     msg.taskId(), msg.documentId(), error);
@@ -165,13 +160,9 @@ public class IngestConsumer {
                     delay, nextRetry, maxRetry, msg.taskId(), msg.documentId());
         } else {
             task.setStatus("FAILED");
+            task.setErrorMsg(abbreviate(error));
             taskMapper.updateById(task);
-            DocumentEntity doc = documentMapper.selectById(msg.documentId());
-            if (doc != null) {
-                doc.setStatus("FAILED");
-                doc.setErrorMsg(abbreviate(error));
-                documentMapper.updateById(doc);
-            }
+            markFailedByTaskType(msg, error);
             try {
                 retryPublisher.publishDlq(msg);
             } catch (Exception ignored) {
@@ -179,6 +170,24 @@ public class IngestConsumer {
             resetKbIndexState(msg);
             log.error("任务重试超限，已入 DLQ task={} doc={} retry={} errorCode=RETRY_EXHAUSTED",
                     msg.taskId(), msg.documentId(), nextRetry);
+        }
+    }
+
+    private void markFailedByTaskType(RetryPublisher.IngestMessage msg, String error) {
+        if ("KG_EXTRACT".equalsIgnoreCase(msg.type())) {
+            // 图谱抽取失败不影响文档 READY 主状态
+            documentMapper.updateKgStatusById(msg.documentId(), "FAILED", abbreviate(error));
+            return;
+        }
+        if ("REBUILD_KG".equalsIgnoreCase(msg.type())) {
+            kbMapper.updateKgStatus(msg.kbId(), "FAILED");
+            return;
+        }
+        DocumentEntity doc = documentMapper.selectById(msg.documentId());
+        if (doc != null) {
+            doc.setStatus("FAILED");
+            doc.setErrorMsg(abbreviate(error));
+            documentMapper.updateById(doc);
         }
     }
 

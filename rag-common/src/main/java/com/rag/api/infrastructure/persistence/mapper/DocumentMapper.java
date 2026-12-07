@@ -49,6 +49,10 @@ public interface DocumentMapper {
 
     int updateStopRequestedById(@Param("id") Long id, @Param("stopRequested") Integer stopRequested);
 
+    int updateKgStatusById(@Param("id") Long id, @Param("kgStatus") String kgStatus, @Param("kgError") String kgError);
+
+    List<java.util.Map<String, Object>> countKgStatusByKbId(@Param("tenantId") String tenantId, @Param("kbId") Long kbId);
+
     int logicDeleteById(@Param("id") Long id);
 
     int logicDeleteByKbId(@Param("kbId") Long kbId);

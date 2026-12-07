@@ -28,6 +28,10 @@ public class DocumentEntity {
     private String errorMsg;
     /** 停止处理标记：0 正常，1 用户请求停止 */
     private Integer stopRequested;
+    /** 文档图谱抽取状态：NONE / PENDING / EXTRACTING / READY / FAILED / SKIPPED */
+    private String kgStatus;
+    /** 文档图谱抽取最近一次失败原因 */
+    private String kgError;
     /** 逻辑删除：0=正常 1=已删除。 */
     private Integer deleted;
 }

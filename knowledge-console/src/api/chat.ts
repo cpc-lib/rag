@@ -1,11 +1,18 @@
 import { fetchEventSource, EventStreamContentType } from '@microsoft/fetch-event-source';
-import type { ChatStreamReq, Citation } from './types';
+import type { ChatStreamReq, Citation, KgEntity, KgRelation } from './types';
+
+export interface SearchResultPayload {
+  citations: Citation[];
+  graphAvailable?: boolean;
+  graphNodes?: KgEntity[];
+  graphEdges?: KgRelation[];
+}
 
 /** 与后端 ChatOrchestrator 事件契约一一对应（spec 5.1） */
 export interface ChatHandlers {
   onSession: (data: { sessionId: number }) => void;
   onSearchStart: (data: { stage: 'kb' | 'tool'; tool?: 'weather' | 'tavily' }) => void;
-  onSearchResult: (data: { citations: Citation[] }) => void;
+  onSearchResult: (data: SearchResultPayload) => void;
   onMessage: (data: { delta: string }) => void;
   onError: (data: { code: string; message: string }) => void;
   onDone: (data: { usage: { promptTokens: number; completionTokens: number } }) => void;
@@ -66,7 +73,7 @@ export async function streamChat(
           handlers.onSearchStart(data as { stage: 'kb' | 'tool'; tool?: 'weather' | 'tavily' });
           break;
         case 'search_result':
-          handlers.onSearchResult(data as { citations: Citation[] });
+          handlers.onSearchResult(data as SearchResultPayload);
           break;
         case 'message':
           handlers.onMessage(data as { delta: string });

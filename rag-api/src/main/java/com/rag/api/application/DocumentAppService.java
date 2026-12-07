@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rag.api.common.BizException;
 import com.rag.api.common.ErrorCode;
 import com.rag.api.common.TenantContext;
+import com.rag.api.infrastructure.graph.GraphStore;
 import com.rag.api.infrastructure.mq.IngestPublisher;
 import com.rag.api.infrastructure.mq.Sha256Publisher;
 import com.rag.api.infrastructure.persistence.entity.ChunkEntity;
@@ -66,6 +67,7 @@ public class DocumentAppService {
     private final ObjectMapper objectMapper;
     private final FileLibraryService fileLibraryService;
     private final Sha256Publisher sha256Publisher;
+    private final GraphStore graphStore;
 
     /**
      * 知识库文档上传前置校验：租户管理员权限 + 扩展名白名单 + 存储配额。
@@ -435,6 +437,14 @@ public class DocumentAppService {
                 } catch (Exception e) {
                     log.warn("Milvus 向量清理失败，已记录补偿任务 collection={} doc={} err={}", milvusName, doc.getId(), e.getMessage());
                     cleanupTaskMapper.insert(buildCleanupTask(doc, "MILVUS", e.getMessage()));
+                }
+            }
+            if (graphStore != null && kb.getKgEnabled() != null && kb.getKgEnabled() == 1) {
+                try {
+                    graphStore.deleteByDocument(doc.getTenantId(), doc.getKbId(), doc.getId());
+                } catch (Exception e) {
+                    log.warn("Neo4j 图谱清理失败，已记录补偿任务 kb={} doc={} err={}", doc.getKbId(), doc.getId(), e.getMessage());
+                    cleanupTaskMapper.insert(buildCleanupTask(doc, "NEO4J", e.getMessage()));
                 }
             }
             minio.deleteObject(doc.getObjectKey());

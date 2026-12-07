@@ -15,6 +15,7 @@ import {
   Spin,
   Steps,
   Table,
+  Tabs,
   Tag,
   Tooltip,
   Typography,
@@ -28,6 +29,8 @@ import { documentApi } from '../api/documents';
 import { uploadApi } from '../api/uploads';
 import { chunkApi } from '../api/chunks';
 import { kbApi } from '../api/knowledgeBases';
+import { kgApi } from '../api/kg';
+import KnowledgeGraphPanel from '../components/KnowledgeGraphPanel';
 import { useAuthStore } from '../store/auth';
 import type { Chunk, DocumentItem, KnowledgeBase } from '../api/types';
 
@@ -498,6 +501,18 @@ export default function KbDetailPage() {
           <Button size="small" icon={<EyeOutlined />} onClick={() => openPreview(r)}>
             预览
           </Button>
+          {kb?.kgEnabled === 1 && r.status === 'READY' && (
+            <Button
+              size="small"
+              onClick={async () => {
+                await kgApi.extractDocument(kbId, r.id);
+                message.success('已投递文档知识图谱抽取任务');
+                loadDocs();
+              }}
+            >
+              抽图谱
+            </Button>
+          )}
           <Popconfirm
             title="重新解析该文档？"
             description="将按当前策略重建自动切片并重新索引，人工切片保留"
@@ -657,13 +672,29 @@ export default function KbDetailPage() {
         </Space>
       </div>
 
-      <Table
-        rowKey="id"
-        loading={loading}
-        columns={docColumns}
-        dataSource={docs}
-        pagination={false}
-        bordered
+      <Tabs
+        defaultActiveKey="docs"
+        items={[
+          {
+            key: 'docs',
+            label: `文档列表（${docs.length}）`,
+            children: (
+              <Table
+                rowKey="id"
+                loading={loading}
+                columns={docColumns}
+                dataSource={docs}
+                pagination={false}
+                bordered
+              />
+            ),
+          },
+          {
+            key: 'kg',
+            label: kb?.kgEnabled === 1 ? '知识图谱（已开启）' : '知识图谱',
+            children: kb ? <KnowledgeGraphPanel kb={kb} /> : null,
+          },
+        ]}
       />
 
       {/* 单文档处理进度弹窗：点击状态列触发，打开期间轮询该文档 */}

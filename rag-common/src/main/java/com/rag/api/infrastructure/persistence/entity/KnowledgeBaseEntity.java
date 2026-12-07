@@ -31,6 +31,12 @@ public class KnowledgeBaseEntity {
     private String indexState;
     /** 重建中的目标版本（index_state=BUILDING 时有效）。 */
     private Integer indexTargetVersion;
+    /** 是否启用知识图谱：0 关闭 1 开启。 */
+    private Integer kgEnabled;
+    /** 自定义实体类型 JSON 数组，空则用默认类型。 */
+    private String kgEntityTypes;
+    /** 知识库图谱状态：IDLE / BUILDING / READY / FAILED。 */
+    private String kgStatus;
     /** 逻辑删除：0=正常 1=已删除。 */
     private Integer deleted;
 }

@@ -24,10 +24,16 @@ import java.util.regex.Pattern;
 @RequiredArgsConstructor
 public class QueryRewriteService {
 
+    public record RewriteOutcome(List<String> queries, List<String> entities) {
+        public static RewriteOutcome empty() {
+            return new RewriteOutcome(List.of(), List.of());
+        }
+    }
+
     private static final String SYSTEM_PROMPT = """
-            你是一个检索查询改写器。结合对话历史，把当前问题改写为不依赖上下文的独立检索查询。
+            你是一个检索查询改写与实体提取器。结合对话历史，把当前问题改写为不依赖上下文的独立检索查询，并提取问题中涉及的核心实体名（最多 5 个）。
             若问题存在多种合理表述，可给出最多 %d 条互补查询，避免同义重复。
-            只输出 JSON：{"queries":["..."]}，不要解释，不要输出 Markdown。
+            只输出 JSON：{"queries":["..."],"entities":["..."]}，不要解释，不要输出 Markdown。
             保留订单号、错误码、接口名等精确标识，不要翻译。
             """;
 
@@ -52,16 +58,21 @@ public class QueryRewriteService {
 
     /** 返回改写/扩展后的检索 Query；空列表表示使用原始 Query。 */
     public List<String> expand(ModelEntity cfg, List<LlmClient.LlmMessage> history, String question) {
+        return expandWithEntities(cfg, history, question).queries();
+    }
+
+    /** 联合返回改写 Query 与问题核心实体名（零额外 LLM 往返）。 */
+    public RewriteOutcome expandWithEntities(ModelEntity cfg, List<LlmClient.LlmMessage> history, String question) {
         if (!enabled || maxQueries < 1 || question == null || question.isBlank()) {
-            return List.of();
+            return RewriteOutcome.empty();
         }
         // 首轮没有指代上下文，改写无收益且会增加一次模型调用
         if (history == null || history.isEmpty()) {
-            return List.of();
+            return RewriteOutcome.empty();
         }
         if (EXACT_TOKEN.matcher(question).find()) {
             log.debug("Query 含精确标识，跳过改写: {}", question);
-            return List.of();
+            return RewriteOutcome.empty();
         }
         try {
             List<LlmClient.LlmMessage> messages = List.of(
@@ -72,32 +83,42 @@ public class QueryRewriteService {
                     messages, null,
                     new LlmClient.ChatParams(BigDecimal.ZERO, BigDecimal.ONE, 256),
                     timeoutSeconds);
-            List<String> queries = parse(resp == null ? null : textOrNull(resp.get("content")));
-            log.info("Query 改写完成 queries={}", queries);
-            return queries;
+            RewriteOutcome outcome = parseOutcome(resp == null ? null : textOrNull(resp.get("content")));
+            log.info("Query 改写完成 queries={} entities={}", outcome.queries(), outcome.entities());
+            return outcome;
         } catch (Exception e) {
             log.warn("Query 改写失败，回退原始查询: {}", e.getMessage());
-            return List.of();
+            return RewriteOutcome.empty();
         }
     }
 
-    private List<String> parse(String content) {
+    private RewriteOutcome parseOutcome(String content) {
         if (content == null || content.isBlank()) {
-            return List.of();
+            return RewriteOutcome.empty();
         }
-        List<String> result = new ArrayList<>();
+        List<String> queries = new ArrayList<>();
+        List<String> entities = new ArrayList<>();
         try {
             JsonNode node = objectMapper.readTree(extractJson(content));
             JsonNode array = node.isArray() ? node : node.get("queries");
             if (array != null && array.isArray()) {
                 for (JsonNode item : array) {
-                    addQuery(result, item.asText());
+                    addQuery(queries, item.asText());
+                }
+            }
+            JsonNode entArray = node.isObject() ? node.get("entities") : null;
+            if (entArray != null && entArray.isArray()) {
+                for (JsonNode item : entArray) {
+                    String ent = item.asText("").trim();
+                    if (!ent.isEmpty() && ent.length() <= 64 && !entities.contains(ent) && entities.size() < 5) {
+                        entities.add(ent);
+                    }
                 }
             }
         } catch (Exception e) {
             log.debug("Query 改写结果解析失败: {}", e.getMessage());
         }
-        return result;
+        return new RewriteOutcome(queries, entities);
     }
 
     private void addQuery(List<String> result, String raw) {

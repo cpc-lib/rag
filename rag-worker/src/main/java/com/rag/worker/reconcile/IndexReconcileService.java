@@ -1,6 +1,7 @@
 package com.rag.worker.reconcile;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rag.api.infrastructure.graph.GraphStore;
 import com.rag.api.infrastructure.persistence.entity.DocumentEntity;
 import com.rag.api.infrastructure.persistence.entity.IndexCleanupTaskEntity;
 import com.rag.api.infrastructure.persistence.entity.KnowledgeBaseEntity;
@@ -52,6 +53,7 @@ public class IndexReconcileService {
     private final IndexCleanupTaskMapper cleanupTaskMapper;
     private final EsIndexer esIndexer;
     private final MilvusIndexer milvusIndexer;
+    private final GraphStore graphStore;
     private final StringRedisTemplate redis;
     private final ObjectMapper objectMapper;
 
@@ -226,6 +228,10 @@ public class IndexReconcileService {
                     budget.spend(1);
                     milvusIndexer.deleteByDocument(IndexNames.physical(kb.getMilvusCollection(), kb.getIndexVersion()),
                             task.getDocumentId());
+                }
+                if ("NEO4J".equals(target)) {
+                    budget.spend(1);
+                    graphStore.deleteByDocument(task.getTenantId(), task.getKbId(), task.getDocumentId());
                 }
                 cleanupTaskMapper.markDone(task.getId());
                 drained++;

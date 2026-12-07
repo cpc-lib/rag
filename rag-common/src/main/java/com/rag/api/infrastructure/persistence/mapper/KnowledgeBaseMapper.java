@@ -31,4 +31,10 @@ public interface KnowledgeBaseMapper {
 
     /** 重建终止：复位状态，目标版本置空（已切换的别名不受影响）。 */
     int resetIndexState(@Param("id") Long id);
+
+    /** 条件置图谱 BUILDING：仅当前非 BUILDING 时成功。 */
+    int markKgBuilding(@Param("id") Long id);
+
+    /** 更新知识库图谱状态（IDLE / BUILDING / READY / FAILED）。 */
+    int updateKgStatus(@Param("id") Long id, @Param("kgStatus") String kgStatus);
 }

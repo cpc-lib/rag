@@ -168,6 +168,12 @@ export interface KnowledgeBase {
   indexState: 'IDLE' | 'BUILDING';
   /** 重建中的目标版本（仅 BUILDING 时有值） */
   indexTargetVersion: number | null;
+  /** 是否启用知识图谱：0 关闭 1 开启 */
+  kgEnabled?: number;
+  /** 自定义实体类型 JSON 数组字符串 */
+  kgEntityTypes?: string | null;
+  /** 知识库图谱状态：IDLE/BUILDING/READY/FAILED */
+  kgStatus?: string | null;
 }
 
 /** 重建索引响应（POST /knowledge-bases/{id}/rebuild-index） */
@@ -184,6 +190,8 @@ export interface KbCreateReq {
   childOverlap?: number;
   chunkStrategy?: string;
   separators?: string[];
+  kgEnabled?: boolean;
+  kgEntityTypes?: string[];
 }
 
 export type KbUpdateReq = Partial<Omit<KbCreateReq, 'name'>> & { name?: string };
@@ -213,6 +221,71 @@ export interface DocumentItem {
   pageCount: number | null;
   warning: string | null;
   errorMsg: string | null;
+  kgStatus?: string | null;
+  kgError?: string | null;
+}
+
+// ---- 知识图谱（Neo4j） ----
+export interface KgEntity {
+  uid: string;
+  name: string;
+  normalizedName: string;
+  entityType: string;
+  description: string;
+  aliases: string[];
+  source: 'AUTO' | 'MANUAL' | string;
+  mentionCount: number;
+}
+
+export interface KgRelation {
+  uid: string;
+  sourceUid: string;
+  sourceName: string;
+  targetUid: string;
+  targetName: string;
+  relationType: string;
+  description: string;
+  weight: number;
+  source: 'AUTO' | 'MANUAL' | string;
+  docIds: number[];
+  chunkIds: number[];
+}
+
+export interface KgStats {
+  kgEnabled: boolean;
+  kgStatus: string;
+  neo4jAvailable: boolean;
+  entityCount: number;
+  relationCount: number;
+  readyDocs: number;
+  pendingDocs: number;
+  extractingDocs: number;
+  failedDocs: number;
+  skippedDocs: number;
+}
+
+export interface KgGraph {
+  nodes: KgEntity[];
+  edges: KgRelation[];
+}
+
+export interface KgEntityPage {
+  records: KgEntity[];
+  total: number;
+}
+
+export interface KgEvidence {
+  documentId: number;
+  documentName: string;
+  chunkId: number;
+  page: number;
+  excerpt: string;
+  content: string;
+}
+
+export interface KgTaskView {
+  taskId: number;
+  type: string;
 }
 
 // ---- 切片 ----

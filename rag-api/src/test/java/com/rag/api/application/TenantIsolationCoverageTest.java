@@ -148,16 +148,16 @@ class TenantIsolationCoverageTest {
                 tenantMenuMapper, passwordEncoder);
         knowledgeBaseService = new KnowledgeBaseService(kbMapper, documentMapper, chunkMapper,
                 modelService, milvus, es, minio, objectMapper, userManageService,
-                promptTemplateService, fileLibraryService, taskMapper, publisher);
+                promptTemplateService, fileLibraryService, taskMapper, publisher, null);
         documentAppService = new DocumentAppService(documentMapper, chunkMapper, taskMapper,
                 cleanupTaskMapper, knowledgeBaseService, quotaService, modelService, minio, es, milvus,
-                publisher, objectMapper, fileLibraryService, sha256Publisher);
+                publisher, objectMapper, fileLibraryService, sha256Publisher, null);
         chunkAppService = new ChunkAppService(chunkMapper, documentMapper, taskMapper,
-                knowledgeBaseService, publisher, minio, objectMapper);
+                knowledgeBaseService, publisher, minio, objectMapper, null);
         chatSessionService = new ChatSessionService(chatSessionMapper, chatMessageMapper, objectMapper);
         promptTemplateServiceUnderTest = new PromptTemplateService(promptMapper, kbMapper, userPromptMapper);
         retrievalService = new RetrievalService(kbMapper, modelService, chunkMapper, documentMapper,
-                llmClient, rerankClient, milvus, es, minio, etcdService, meterRegistry);
+                llmClient, rerankClient, milvus, es, minio, etcdService, meterRegistry, null);
         // 读名称统一走别名解析：单测中直接回退逻辑基名，保持原有 stub 参数
         lenient().when(es.resolveReadName(anyString())).thenAnswer(inv -> inv.getArgument(0));
         lenient().when(milvus.resolveReadName(anyString())).thenAnswer(inv -> inv.getArgument(0));

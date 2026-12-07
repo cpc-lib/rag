@@ -135,19 +135,31 @@ public class ChatOrchestrator {
             }
 
             if (!toolHit) {
-                // 知识库路径：Query 改写（可配置）→ 混合检索 → 模板渲染 → 流式生成
+                // 知识库路径：Query 改写 + 实体识别 → 三路混合检索（向量/BM25/图谱）→ 模板渲染 → 流式生成
                 send(emitter, "search_start", Map.of("stage", "kb"));
-                List<String> rewritten = queryRewriteService.expand(cfg, history, question);
+                QueryRewriteService.RewriteOutcome rewritten =
+                        queryRewriteService.expandWithEntities(cfg, history, question);
                 RetrievalService.RetrievalResult rr =
-                        retrievalService.retrieve(session, kbId, question, rewritten);
+                        retrievalService.retrieve(session, kbId, question, rewritten.queries(), rewritten.entities());
                 citations = rr.citations();
-                send(emitter, "search_result", Map.of("citations", citations,
-                        "degraded", rr.degraded(),
-                        "vectorAvailable", rr.vectorAvailable(),
-                        "keywordAvailable", rr.keywordAvailable()));
+                Map<String, Object> searchPayload = new HashMap<>();
+                searchPayload.put("citations", citations);
+                searchPayload.put("degraded", rr.degraded());
+                searchPayload.put("vectorAvailable", rr.vectorAvailable());
+                searchPayload.put("keywordAvailable", rr.keywordAvailable());
+                searchPayload.put("graphAvailable", rr.graphAvailable());
+                if (!rr.graphNodes().isEmpty() || !rr.graphEdges().isEmpty()) {
+                    searchPayload.put("graphNodes", rr.graphNodes());
+                    searchPayload.put("graphEdges", rr.graphEdges());
+                }
+                send(emitter, "search_result", searchPayload);
 
+                String material = buildMaterial(citations);
+                if (rr.graphContext() != null && !rr.graphContext().isBlank()) {
+                    material = rr.graphContext() + "\n\n" + material;
+                }
                 String systemPrompt = promptTemplateService.render(
-                        template, buildMaterial(citations), "", question);
+                        template, material, "", question);
                 List<LlmClient.LlmMessage> messages = new ArrayList<>();
                 messages.add(new LlmClient.LlmMessage("system", systemPrompt));
                 messages.addAll(history);

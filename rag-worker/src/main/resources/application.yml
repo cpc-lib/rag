@@ -1,6 +1,9 @@
 spring:
   application:
     name: rag-worker
+  # 知识图谱使用 rag-common 的 GraphStore（rag.neo4j.*）；排除 Boot 自带的 spring.neo4j.* 驱动
+  autoconfigure:
+    exclude: org.springframework.boot.autoconfigure.neo4j.Neo4jAutoConfiguration
   main:
     web-application-type: none
   task:
@@ -65,6 +68,15 @@ rag:
   milvus:
     host: ${MIDDLEWARE_HOST:127.0.0.1}
     port: ${MILVUS_PORT:19530}
+  neo4j:
+    enabled: ${NEO4J_ENABLED:true}
+    uri: bolt://${NEO4J_HOST:${MIDDLEWARE_HOST:127.0.0.1}}:${NEO4J_PORT:7687}
+    username: ${NEO4J_USER:neo4j}
+    password: ${NEO4J_PASSWORD:rag123456}
+    database: ${NEO4J_DATABASE:neo4j}
+    connection-timeout-seconds: 5
+    query-timeout-seconds: 5
+    max-connection-pool-size: 32
   etcd:
     endpoints: http://${MIDDLEWARE_HOST:127.0.0.1}:${ETCD_PORT:2379}
     enabled: true
@@ -103,6 +115,10 @@ rag:
     task-heartbeat-interval-ms: ${RAG_TASK_HEARTBEAT_INTERVAL_MS:60000}
     # 僵尸任务判定阈值（分钟）：需明显大于心跳间隔；进程崩溃后最迟该时长内重投
     stale-task-minutes: ${RAG_STALE_TASK_MINUTES:15}
+    kg:
+      batch-concurrency: ${RAG_KG_BATCH_CONCURRENCY:2}
+      batch-max-tokens: ${RAG_KG_BATCH_MAX_TOKENS:1500}
+      llm-timeout-seconds: ${RAG_KG_LLM_TIMEOUT_SECONDS:90}
 
 logging:
   level:
