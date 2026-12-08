@@ -1,7 +1,7 @@
 # 任务清单：知识图谱（GraphRAG）能力建设（Neo4j 版）
 
 > 关联 spec：[spec/knowledge-graph.md](../spec/knowledge-graph.md)
-> 交付状态：**已实施（待提交）**
+> 交付状态：**已实施并推送**（`a191acb` 功能主体，`a521923` 抽取调优与修复）
 > 基线 commit：`e882be0`
 
 ---

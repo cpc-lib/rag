@@ -81,7 +81,7 @@ cd knowledge-console && npm run build
 ### 3.1 rag-api 包结构 `com.rag.api`
 
 - `interfaces/` — Controller（路由前缀统一 `/api/v1`）、`dto/Dtos.java`（record 集中定义）、`GlobalExceptionHandler`、`security/{JwtAuthFilter,AuthGuard}`、`guard/SseConnectionGuard`
-- `application/` — 业务服务（无接口的单实现 @Service）：`AuthService`、`ChatOrchestrator`（SSE 编排）、`RetrievalService`（混合检索）、`DocumentAppService`、`ChunkAppService`、`KnowledgeBaseService`、`PromptTemplateService`、`ModelService`、`TenantService`、`UserManageService`、`MenuService`、`ToolConfigService`、`QuotaService`、`ChatSessionService`、`ImageGenerationService`
+- `application/` — 业务服务（无接口的单实现 @Service）：`AuthService`、`ChatOrchestrator`（SSE 编排）、`RetrievalService`（混合检索）、`KgRetrievalService`（图谱增强检索）、`KnowledgeGraphService`（图谱管理与任务投递）、`DocumentAppService`、`ChunkAppService`、`KnowledgeBaseService`、`PromptTemplateService`、`ModelService`、`TenantService`、`UserManageService`、`MenuService`、`ToolConfigService`、`QuotaService`、`ChatSessionService`、`ImageGenerationService`
 - `infrastructure/`（**persistence 层已整体抽到 rag-common**，本模块不再有 entity/mapper）
   - `llm/LlmClient`、`image/ZImageClient`（文生图）
   - `search/{EsSearchClient,MilvusClientWrapper}`、`storage/{ObjectStorage,MultipartStorage}`（S3 协议，RustFS/MinIO 通用）、`etcd/EtcdService`、`mq/IngestPublisher`
@@ -96,11 +96,14 @@ cd knowledge-console && npm run build
 - `resources/mapper/*.xml` — 所有 DB CRUD 的唯一实现：SELECT 显式 `deleted = 0`（有该列的表）、删除统一 `UPDATE SET deleted = 1`、insert 用 `useGeneratedKeys`
 - `config/RagPersistenceAutoConfiguration` — MetaObjectHandler 自动填充：insert 补 `createdAt/updatedAt`、update 刷新 `updatedAt`；**必须判空 setValue，禁用 strictInsertFill**（普通接口 Mapper 不注册 TableInfo，strict 填充会静默跳过）；经 `AutoConfiguration.imports` 注册，api/worker 两端生效
 - 两端 yml 均已配置 `mybatis-plus.mapper-locations: classpath*:mapper/*.xml`；worker 的 `@MapperScan` 指向 `com.rag.api.infrastructure.persistence.mapper`
+- `graph/` — 知识图谱存储：`GraphStore` 接口、`Neo4jGraphStore`（驱动 5.x）、`GraphModels`、`EntityNormalizer`、`Neo4jAutoConfiguration` + `Neo4jProperties`（`rag.neo4j.*`），api/worker 共用；两端 yml 需 `spring.autoconfigure.exclude` 排除 Boot 自带 `Neo4jAutoConfiguration`，否则 `/actuator/health` 会 DOWN
 
 ### 3.3 rag-worker 包结构 `com.rag.worker`
 
 - `consumer/IngestConsumer` — 手动 ack、按租户信号量限流（`TenantMqSemaphore`）、失败延迟重试（TTL+DLQ，`RetryPublisher`），超 `rag.worker.max-retry` 置 FAILED
-- `pipeline/PipelineProcessor` — 状态机：`PARSE`（解析→切片→Embedding→双写）与 `REINDEX`（保留切片重嵌重建）
+- `pipeline/PipelineProcessor` — 状态机：`PARSE`（解析→切片→Embedding→双写）、`REINDEX`（保留切片重嵌重建）、`KG_EXTRACT`（单文档图谱抽取）、`REBUILD_KG`（逐篇重建整库图谱）
+- `pipeline/kg/KgExtractService` — 图谱抽取：按 token 切批 + 并发调用 CHAT 模型，归一化后写 Neo4j，回写 `document.kg_status`；单篇失败不阻断整库
+- `infrastructure/llm/{EmbeddingClient,VisionClient,KgLlmClient}`、`ocr/OcrService`、`search/{EsIndexer,MilvusIndexer}`、`storage/ObjectStorage`（S3 协议）、`etcd/WorkerRegistry`
 - `pipeline/ParseService` — txt/md 直读；docx/xlsx 用 POI；pdf 用 PDFBox 2.x 文本层 + 扫描页 Tess4J OCR；html 用 jsoup；图片走 Vision
 - `pipeline/chunk/` — 15 种切片策略（见 §5），SPI 风格：`ChunkStrategy.mode()/plan(ChunkContext)`；`ChunkStrategyRouter` 注入 `List<ChunkStrategy>` 并解析 AUTO；`ChunkSupport` 提供共享机制
 - `infrastructure/llm/{EmbeddingClient,VisionClient}`、`ocr/OcrService`、`search/{EsIndexer,MilvusIndexer}`、`storage/ObjectStorage`（S3 协议）、`etcd/WorkerRegistry`
@@ -154,7 +157,25 @@ Milvus 向量召回 vectorTopN(20) + ES BM25 keywordTopN(20)
 
 SSE 事件类型（ChatOrchestrator）：`session` / `search_start` / `search_result`（含 citations）/ `message`（delta）/ `done`（usage）/ `error`。
 
-### 4.3 切片的 Parent-Child 模型
+### 4.3 知识图谱抽取与检索
+
+```
+知识库 kg_enabled=1 且文档 READY
+  → pipeline_task(KG_EXTRACT) + IngestPublisher（不阻塞文档上线）
+  → KgExtractService：按 rag.worker.kg.batch-max-tokens 切批
+      → KgLlmClient 并发调用 CHAT 模型（batch-concurrency，默认 4）
+      → EntityNormalizer 归一化 → Neo4jGraphStore 写 Entity/Chunk/RELATES/EVIDENCED_BY
+      → 回写 document.kg_status（READY/FAILED + kg_error）
+手动「重建图谱」→ pipeline_task(REBUILD_KG)：逐篇 READY 文档抽取，最后汇总 kb_status
+问答侧：RetrievalService → KgRetrievalService 按命中切片匹配实体，扩展 kg-max-hops(2) 跳子图
+         → 三元组按 kg-max-tokens 截断后注入 prompt
+```
+
+- 图谱接口 `/api/v1/knowledge-bases/{kbId}/kg/*`；**人工维护（增删改）强制租户管理员**，浏览/统计允许有知识库权限的用户
+- Neo4j 读写全部按 `tenantId + kbId` 过滤；`source=MANUAL` 实体不会被自动抽取覆盖
+- 任务表 `pipeline_task.kb_id` **NOT NULL 且无默认值**，新建任何任务（含 KG_EXTRACT/REBUILD_KG）都必须 `setKbId`
+
+### 4.4 切片的 Parent-Child 模型
 
 `chunk` 表 `chunk_type` 为 PARENT/CHILD；只有 CHILD 参与 embedding 与索引，检索命中后在 DB 内扩展到 parent。人工新增/编辑的切片 `status=MANUAL`，重解析只删 `AUTO` 行；手工编辑 AUTO child 会使其脱离 parent。
 
@@ -176,10 +197,12 @@ SSE 事件类型（ChatOrchestrator）：`session` / `search_start` / `search_re
 - 模型池 `model`：类型 `CHAT/VISION/EMBEDDING/IMAGE/RERANK`，每类型每租户最多一条 `enabled=1`
 - 权限两层：菜单（`user_feature` MENU，如 chat/image-studio）+ 工具（TOOL）；知识库/提示词另有 `user_kb/user_prompt` 数据授权
 - `chunk` 实体**没有** tokenCount 字段（DDL 无此列）
+- `knowledge_base` 图谱字段：`kg_enabled` / `kg_status(BUILDING/READY/FAILED)` / `kg_entity_types`；`document` 图谱字段：`kg_status(NONE/PENDING/EXTRACTING/READY/FAILED)` / `kg_error`
+- `pipeline_task.type` 取值：`PARSE / REINDEX / REBUILD_KB / KG_EXTRACT / REBUILD_KG`，`kb_id` 非空
 
 ## 7. 配置与外部依赖
 
-- 后端配置命名空间 `rag.*`：jwt、storage（S3 协议 endpoint/access-key/secret-key/bucket/region/presign-minutes）、milvus、etcd、mq、retrieval（top-k/rrf-k/max-context-tokens 等）、llm 超时、chat SSE 超时、worker 重试、ocr tessdata
+- 后端配置命名空间 `rag.*`：jwt、storage（S3 协议 endpoint/access-key/secret-key/bucket/region/presign-minutes）、milvus、neo4j（uri/username/password/database/timeout/pool）、etcd、mq、retrieval（top-k/rrf-k/max-context-tokens/kg-* 等）、llm 超时、chat SSE 超时、worker 重试、ocr tessdata
 - etcd 双重身份：Milvus 元数据后端 + 业务动态配置/注册中心，业务前缀 `/rag/`；检索参数 etcd `/rag/config/global/retrieval` 可热更覆盖 yml 兜底值
 - 模型连接：OpenAI 兼容 HTTP（WebClient），Base URL 入库时自动去除首尾反引号/引号/空白/斜杠；Embedding 每批 ≤10（阿里云 MAAS 限制）
 - LLM/WebClient 用 `ConnectionProvider.newConnection()`，避免空闲长连接被中间网络设备 RST
@@ -210,6 +233,10 @@ SSE 事件类型（ChatOrchestrator）：`session` / `search_start` / `search_re
 - **文生图 404 NOT_FOUND**：image base 要填裸 host，不能带 `/compatible-mode/v1` 后缀（`ZImageClient` 会规整一次但别依赖）
 - **MyBatis XML/实体包名**：所有实体与 Mapper 已统一抽到 rag-common（`com.rag.api.infrastructure.persistence.*`），worker 直接引用 rag-common 的类，**不再有 `com.rag.worker.*` 的持久层类**。新增表时实体/Mapper/XML 都加到 rag-common
 - **Windows PowerShell**：不支持 `&&` 连接命令，用 `;` 或分行；路径含中文注意 UTF-8
+- **建任务报 `kb_id doesn't have a default value`**：`pipeline_task.kb_id` 非空，KG_EXTRACT/REBUILD_KG 等任务插入前必须 `setKbId`
+- **worker 一直空转"租户 MQ 并发已达上限"**：`TenantMqSemaphore` 用 Redis 计数，强杀 worker 会泄漏许可；删除 `rag:mq:conc:{tenantId}` 即可恢复
+- **`/actuator/health` DOWN 且日志含 Neo4j `Unsupported authentication token`**：Boot 自带 Neo4j 健康检查未排除，确认两端 yml 的 `spring.autoconfigure.exclude` 含 `Neo4jAutoConfiguration`
+- **Neo4j Browser 登录报 `too many times in a row`**：连续输错触发节流，等待 1~2 分钟后重试；凭据默认 `neo4j / rag123456`（`NEO4J_AUTH`）
 
 ## 10. 参考文档
 

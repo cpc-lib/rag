@@ -9,6 +9,7 @@
 - **多格式解析**：txt / md / docx / xlsx / csv / pdf（文本层 + 扫描件 Tess4J OCR）/ html / 代码文件 / 图片（Vision 多模态）
 - **15 种切片策略**：固定大小、递归、段落、句子、语义、结构化、Markdown、HTML、PDF 版面、表格、QA、Parent-Child、滑动窗口、代码、AUTO
 - **混合检索**：Milvus 向量召回 + ES BM25 关键词召回 → RRF 融合 → 可选 Rerank 精排 → Parent 内容扩展 → Token Budget 截断
+- **知识图谱（GraphRAG）**：知识库可开启图谱开关，文档 READY 后自动异步抽取实体/关系写入 Neo4j；问答时按命中切片匹配实体并扩展 1~2 跳子图注入上下文；支持子图浏览、实体/关系人工维护与证据切片原文溯源
 - **流式问答**：SSE 输出（检索过程 / 引用来源 / 正文增量 / 用量统计），支持多轮会话与提示词模板；历史会话可删除（逻辑删除）
 - **AI 文生图**：独立画图工作台，生成结果持久化到对象存储（RustFS），保留个人历史记录
 - **文件库**：S3 原生分片上传（断点续传）+ 在线播放，视频自动转 HLS（H.264+AAC，NVENC 优先），音频/文本/图片即点即播；支持重新转码
@@ -22,7 +23,7 @@
 | 后端 | Java 17、Spring Boot 3.3.5、Spring WebFlux（模型调用）、MyBatis-Plus 3.5.7 |
 | 前端 | React 18、TypeScript 5、Vite 5、Ant Design 5、Zustand |
 | 消息 | RabbitMQ 3.13（手动 ack、TTL + DLQ 重试、租户信号量限流） |
-| 存储/检索 | MySQL 8.4、Redis 7.4、RustFS（S3 兼容）、Elasticsearch 8.14、Milvus 2.5、etcd 3.5 |
+| 存储/检索 | MySQL 8.4、Redis 7.4、RustFS（S3 兼容）、Elasticsearch 8.14、Milvus 2.5、Neo4j 5.26（知识图谱）、etcd 3.5 |
 | 文档处理 | Apache PDFBox 2.x、POI、jsoup、JavaParser、Tess4J |
 | 模型接入 | OpenAI 兼容 HTTP 接口（Chat / Embedding / Vision / Rerank / 文生图） |
 | 视频处理 | FFmpeg 7.1（HLS、NVENC、WebSocket 实时进度推送） |
@@ -42,6 +43,7 @@ rag/
 ```
 
 - 实体 / Mapper / MyBatis XML 统一在 `rag-common`（`com.rag.api.infrastructure.persistence.*`），api 与 worker 共享，不再各自维护持久层
+- 知识图谱存储抽象同样在 `rag-common`（`com.rag.api.infrastructure.graph`）：`GraphStore` 接口 + `Neo4jGraphStore` 实现，经 `Neo4jAutoConfiguration` 注册，api / worker 共用一套 `rag.neo4j.*` 配置
 - 两个后端进程必须连接同一套中间件，并使用相同的 JWT 密钥与模型配置
 
 ## 系统架构
@@ -346,6 +348,24 @@ SSE 事件：`session` / `search_start` / `search_result`（含引用）/ `messa
 
 以上参数均有 yml 兜底值，可从 etcd `/rag/config/global/retrieval` 热更覆盖。
 
+### 知识图谱构建与检索
+
+```mermaid
+flowchart TD
+    A["知识库开启 kg_enabled=1"] --> B["文档 READY"]
+    B --> C["自动投递 pipeline_task(KG_EXTRACT)<br/>worker 逐批调用 CHAT 模型抽取"]
+    B2["手动「重建图谱」<br/>pipeline_task(REBUILD_KG)"] --> C2["逐篇 READY 文档抽取<br/>单篇失败记 FAILED 继续"]
+    C --> D["实体归一化 EntityNormalizer<br/>写入 Neo4j：实体/RELATES/EVIDENCED_BY"]
+    C2 --> D
+    D --> E["问答检索：命中切片 → 实体匹配<br/>扩展 1~2 跳子图（kg-max-hops）"]
+    E --> F["子图三元组注入 Prompt<br/>受 kg-max-tokens 预算约束"]
+```
+
+- 抽取异步执行，不阻塞文档上线；文档级状态 `kg_status(NONE/PENDING/EXTRACTING/READY/FAILED)`，知识库级 `kg_status(BUILDING/READY/FAILED)`
+- 抽取按 `rag.worker.kg.batch-max-tokens` 切批、`batch-concurrency` 并行调用 CHAT 模型，单批失败仅记录 `kg_error` 不中断整库构建
+- 图谱管理接口：`GET /api/v1/knowledge-bases/{kbId}/kg/{stats,graph,entities,entities/{uid}/evidences}`、`POST/DELETE .../kg/entities`、`.../kg/relations`、`POST .../kg/rebuild`、`POST .../kg/documents/{docId}/extract`；人工维护强制租户管理员
+- Neo4j 图模型：`(:Entity)` + `(:Chunk)` 证据节点，关系 `RELATES`（语义关系，谓词在 `relationType`）与 `EVIDENCED_BY`（实体→切片证据，含 `excerpt`），字段明细见下文「数据与对象存储」
+
 ### 视频转码
 
 ```
@@ -443,6 +463,7 @@ flowchart LR
 | `ChatSessionController` | `/api/v1/chat-sessions` | 历史会话与消息 |
 | `ImageController` | `/api/v1/images` | 文生图 / 历史 / 鉴权代理下载 |
 | `QuotaController` | `/api/v1/quotas` | 存储、Token、SSE、MQ 配额用量 |
+| `KnowledgeGraphController` | `/api/v1/knowledge-bases/{kbId}/kg` | 图谱统计 / 子图浏览 / 实体关系维护 / 重建 / 单文档抽取 |
 | `FileLibraryController` | `/api/v1/library/files` | 文件库、分片上传、在线播放、触发转码 |
 | `SubtitleController` | `/api/v1/subtitles` | 字幕导入 / 编辑 / 翻译 |
 | `PipelineOpsController` | `/api/v1/ops/pipeline` | 队列积压查看、DLQ 重放 |
@@ -464,6 +485,8 @@ flowchart LR
 - `TenantService`：租户与配额字段（存储 / 月 Token / SSE 并发 / MQ 并发）
 - `UserManageService`：用户与三类授权（菜单、工具、知识库/提示词）
 - `MenuService` / `ToolConfigService`：菜单目录与租户开通；工具可用 = 租户开关 AND 用户授权
+- `KnowledgeGraphService`：图谱统计、子图浏览、实体/关系人工维护、整库重建与单文档抽取（`pipeline_task` 投递），维护接口强制租户管理员
+- `KgRetrievalService`：问答侧图谱增强，按命中切片匹配实体并扩展子图，组装三元组上下文并按 token 预算截断
 - `QuotaService`：存储用量优先按对象存储租户前缀实测，不可达降级 DB 求和；上传前拦截
 - `ChatSessionService`：会话与消息持久化、token 用量累计
 - `ImageGenerationService`：文生图 → 下载 → 对象存储 → `generated_image` 落库
@@ -505,7 +528,9 @@ flowchart LR
 - `consumer/StaleTaskRecovery`：启动时回收僵死 RUNNING 任务
 - `mq/RetryPublisher`、`mq/TenantMqSemaphore`：延迟重试投递（per-message TTL）与租户并发额度
 - `config/RabbitConfig`、`config/ExecutorConfig`：与 API 侧同构声明拓扑；三类消费者统一线程池
-- `pipeline/PipelineProcessor`：`PARSE`（解析→切片→图片素材→向量化→双写）与 `REINDEX`（保留切片重嵌重建）
+- `pipeline/PipelineProcessor`：`PARSE`（解析→切片→图片素材→向量化→双写）、`REINDEX`（保留切片重嵌重建）、`KG_EXTRACT`（单文档图谱抽取）与 `REBUILD_KG`（逐篇重建整库图谱）
+- `pipeline/kg/KgExtractService`：按 token 切批、多线程调用 CHAT 模型抽取实体/关系，归一化后写入 Neo4j，并回写文档 `kg_status`
+- `infrastructure/llm/KgLlmClient`：图谱抽取专用 Chat 调用（低温度、JSON 输出）
 - `pipeline/ParseService`：按扩展名分派；PDF 同时抽取内嵌位图与矢量页截图
 - `pipeline/image/ImageAssetService`：图片 OCR + Vision 描述、上传对象存储、生成 IMAGE 切片
 - `pipeline/TokenCounter`：近似 token 计数（中文 1 字≈1 token，ASCII 连续段 ceil(len/4)），无第三方 tokenizer
@@ -563,10 +588,10 @@ direct exchange: rag.ingest（API / Worker 双侧幂等声明，持久化）
 | `sys_menu` / `sys_tool` | 菜单/工具目录 | `code` 唯一 |
 | `user_feature` | 功能授权 | `user_id + feature_type(MENU/TOOL) + code` |
 | `user_kb` / `user_prompt` | 数据授权 | 知识库与提示词模板 |
-| `knowledge_base` | 知识库 | 每库独立 `es_index` / `milvus_collection`；切片策略与参数 |
-| `document` | 文档 | `object_key`、`status`、`progress`、`page_count`、`warning` / `error_msg` |
+| `knowledge_base` | 知识库 | 每库独立 `es_index` / `milvus_collection`；切片策略与参数；图谱开关 `kg_enabled` / `kg_status` / `kg_entity_types` |
+| `document` | 文档 | `object_key`、`status`、`progress`、`page_count`、`warning` / `error_msg`；图谱抽取 `kg_status` / `kg_error` |
 | `chunk` | 切片 | `chunk_type(PARENT/CHILD)`、`parent_chunk_id`、`status(AUTO/MANUAL/DELETED)`、`content_type(TEXT/TABLE/IMAGE/CODE)`、`image_url/image_ocr/image_vision`；**无 tokenCount 列** |
-| `pipeline_task` | 流水线任务 | `type(PARSE/REINDEX)`、`status(PENDING/RUNNING/SUCCESS/FAILED/CANCELLED)`、`retry_count` |
+| `pipeline_task` | 流水线任务 | `type(PARSE/REINDEX/KG_EXTRACT/REBUILD_KG)`、`status(PENDING/RUNNING/SUCCESS/FAILED/CANCELLED)`、`retry_count`；`kb_id` 非空 |
 | `prompt_template` | 提示词 | 归属 `kb_id`；`is_default` |
 | `model` | 模型池 | `tenant + type + enabled`；密钥脱敏返回 |
 | `chat_session` / `chat_message` | 会话/消息 | 按 `tenant_id + user_id` 隔离；消息存 citations 与 token 用量 |
@@ -584,10 +609,22 @@ PDF 图片    {tenantId}/{kbId}/derived/{docId}/images/p{page}-{hash8}.png
 视频 HLS    {原文件 objectKey}.hls/
 ```
 
+Neo4j 图谱模型（`rag.neo4j.database`，默认 `neo4j`）：
+
+```
+(:Entity {uid, tenantId, kbId, name, normalizedName, entityType, description,
+          aliases, source(AUTO/MANUAL), mentionCount, createdAt, updatedAt})
+(:Chunk  {uid, tenantId, kbId, documentId, chunkId})                 // 证据锚点
+(:Entity)-[:RELATES {uid, tenantId, kbId, relationType, description, weight}]->(:Entity)
+(:Entity)-[:EVIDENCED_BY {documentId, chunkId, tenantId, kbId, excerpt}]->(:Chunk)
+```
+
+`source=MANUAL` 的实体在自动抽取时不会被覆盖。所有读写按 `tenantId + kbId` 过滤，与业务库的租户隔离口径一致。
+
 ### 前端导读（knowledge-console）
 
 - 入口 `main.tsx` → `App.tsx`：三层路由守卫 `RequireAuth`（登录）/ `RequireUserType`（角色）/ `RequireMenu`（普通用户菜单码）
-- 页面：`LoginPage`、`TenantsPage`、`ModelConfigPage`、`KnowledgeBasesPage` + `KbDetailPage`、`PromptPage`、`ToolConfigPage`、`UsersPage`、`QuotaPage`、`ChatPage`、`ImageStudioPage`、`FileLibraryPage` + `FilePreviewPage`、`SubtitlePage`、`TranslateLangPage`
+- 页面：`LoginPage`、`TenantsPage`、`ModelConfigPage`、`KnowledgeBasesPage` + `KbDetailPage`（文档列表 / 知识图谱双 Tab，图谱用 `components/KnowledgeGraphPanel.tsx`）、`PromptPage`、`ToolConfigPage`、`UsersPage`、`QuotaPage`、`ChatPage`、`ImageStudioPage`、`FileLibraryPage` + `FilePreviewPage`、`SubtitlePage`、`TranslateLangPage`
 - `api/client.ts`：axios 实例，拦截器注入 Bearer 与租户头，401 清登录态；类型集中在 `api/types.ts`
 - `store/auth.ts`：Zustand 持久化 token / 用户 / menuCodes
 - SSE 问答用 `@microsoft/fetch-event-source`，事件名与后端一致；Vite 仅代理 `/api → http://localhost:8080`
@@ -612,6 +649,7 @@ PDF 图片    {tenantId}/{kbId}/derived/{docId}/images/p{page}-{hash8}.png
 | `RAG_JWT_SECRET` | 开发默认值 | JWT 签名密钥，**生产环境必须修改**，且 API / Worker 保持一致 |
 | `RUSTFS_PORT` / `RUSTFS_USER` / `RUSTFS_PASSWORD` / `RUSTFS_BUCKET` | `9000` / `rustfsadmin` / `rustfsadmin123` / `rag-files` | RustFS 对象存储 |
 | `ES_PORT` / `MILVUS_PORT` / `ETCD_PORT` | `9200` / `19530` / `2379` | 检索组件端口 |
+| `NEO4J_HOST` / `NEO4J_PORT` / `NEO4J_USER` / `NEO4J_PASSWORD` | `127.0.0.1` / `7687` / `neo4j` / `rag123456` | 知识图谱连接（与 docker-compose 的 `NEO4J_AUTH` 对应） |
 | `RAG_OCR_TESSDATA` / `RAG_OCR_LANGS` | 空 / `chi_sim+eng` | OCR 训练数据目录与语言，留空则 OCR 静默降级 |
 | `RAG_MEDIA_FFMPEG_PATH` | `D:\release\rag\tools\ffmpeg-7.1\bin\ffmpeg.exe` | FFmpeg 路径（Windows 需正确配置） |
 

@@ -1,7 +1,7 @@
 # 知识图谱（GraphRAG）能力设计规格（Neo4j 版）
 
 > 适用模块：`rag-common` / `rag-api` / `rag-worker` / `knowledge-console` / `docker-compose.yml`
-> 基线 commit：`e882be0`（设计阶段，待实施）
+> 基线 commit：`e882be0`（设计阶段）→ 已实施并推送：`a191acb`（功能主体）、`a521923`（抽取调优与修复）
 > 关联 plan：[plan/knowledge-graph.md](../plan/knowledge-graph.md)
 
 ---
