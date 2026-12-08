@@ -21,6 +21,76 @@ function extOf(name: string): string {
   return i >= 0 ? name.slice(i + 1).toLowerCase() : '';
 }
 
+/**
+ * 按 q 参数把预览滚动到命中内容，返回是否成功定位。
+ * 先按文本节点精确定位；Markdown/docx 的片段常跨多个块，且原文含 Markdown 标记，
+ * 因此再按逐步缩短的前缀做元素级匹配（取命中且文本最短的元素，避免滚到页面顶部）。
+ */
+function scrollToSnippet(container: HTMLElement | null, snippet: string): boolean {
+  if (!container || !snippet.trim()) {
+    return false;
+  }
+  const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const full = normalize(snippet);
+  const needles: string[] = [];
+  [full, normalize(snippet.replace(/[^\p{L}\p{N}\s]/gu, ' '))].forEach((n) => {
+    if (n.length >= 4) {
+      needles.push(n);
+    }
+  });
+  // Markdown 源码与渲染结果常有差异（标题/列表符号），退化到更短前缀再匹配
+  for (const ratio of [0.7, 0.5, 0.35]) {
+    const cut = Math.floor(full.length * ratio);
+    if (cut >= 6) {
+      needles.push(full.slice(0, cut).trim());
+    }
+  }
+
+  const elements = Array.from(
+    container.querySelectorAll<HTMLElement>('p,li,h1,h2,h3,h4,h5,h6,td,th,pre,blockquote,code'),
+  );
+
+  for (const needle of needles) {
+    if (needle.length < 4) {
+      continue;
+    }
+    // 1) 文本节点精确定位（text/pre 场景可按字符居中）
+    const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    while (node) {
+      const value = node.nodeValue || '';
+      const idx = value.indexOf(needle);
+      if (idx >= 0) {
+        const range = document.createRange();
+        range.setStart(node, idx);
+        range.setEnd(node, Math.min(value.length, idx + needle.length));
+        const rect = range.getBoundingClientRect();
+        const box = container.getBoundingClientRect();
+        if (rect.height > 0) {
+          container.scrollTop += rect.top - box.top - box.height / 2;
+          return true;
+        }
+      }
+      node = walker.nextNode();
+    }
+    // 2) 元素级匹配：取文本最短的命中元素
+    let best: HTMLElement | null = null;
+    let bestLen = Number.MAX_SAFE_INTEGER;
+    for (const el of elements) {
+      const text = normalize(el.textContent || '');
+      if (text.includes(needle) && text.length < bestLen) {
+        best = el;
+        bestLen = text.length;
+      }
+    }
+    if (best) {
+      best.scrollIntoView({ block: 'center' });
+      return true;
+    }
+  }
+  return false;
+}
+
 /** docx-preview 解析后的模型节点（只声明排版修复用到的字段） */
 type DocxNode = {
   type?: string;
@@ -309,9 +379,14 @@ export default function FilePreviewPage() {
   const [hasFile, setHasFile] = useState(false);
   const blobRef = useRef<Blob | null>(null);
   const docxRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   const ext = extOf(fileName);
   const kind = kindOf(ext);
+  /** 来自知识图谱证据的定位参数：页码（0 基）与命中文本片段 */
+  const q = (sp.get('q') || '').trim();
+  const pageRaw = sp.get('page');
+  const pageParam = pageRaw == null || pageRaw.trim() === '' ? null : Number(pageRaw);
 
   useEffect(() => {
     document.title = fileName;
@@ -427,6 +502,25 @@ export default function FilePreviewPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [documentId, fileName]);
 
+  // 带 q 参数时，渲染完成后自动滚动到命中内容（PDF 走 #page 定位，iframe 内无法脚本滚动）
+  useEffect(() => {
+    if (loading || error || !q) {
+      return;
+    }
+    if (['pdf', 'image', 'video', 'audio', 'xlsx', 'doc', 'other'].includes(kind)) {
+      return;
+    }
+    // 内容可能异步渲染（docx/mermaid），轮询重试直到定位成功或超时
+    let tries = 0;
+    const timer = window.setInterval(() => {
+      tries += 1;
+      if (scrollToSnippet(scrollRef.current, q) || tries >= 20) {
+        window.clearInterval(timer);
+      }
+    }, 200);
+    return () => window.clearInterval(timer);
+  }, [loading, error, q, kind, text, docHtml]);
+
   const handleDownload = () => {
     const blob = blobRef.current;
     if (!blob) {
@@ -469,7 +563,11 @@ export default function FilePreviewPage() {
     switch (kind) {
       case 'pdf':
         return url ? (
-          <iframe src={url} title={fileName} style={{ width: '100%', height: '100%', border: 0 }} />
+          <iframe
+            src={pageParam == null ? url : `${url}#page=${pageParam + 1}`}
+            title={fileName}
+            style={{ width: '100%', height: '100%', border: 0 }}
+          />
         ) : null;
       case 'image':
         return url ? (
@@ -658,6 +756,7 @@ export default function FilePreviewPage() {
         </Space>
       </div>
       <div
+        ref={scrollRef}
         style={{
           flex: 1,
           minHeight: 0,

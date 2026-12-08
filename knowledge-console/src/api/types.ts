@@ -356,6 +356,8 @@ export interface ToolCatalogItem {
 
 // ---- 配额 ----
 export interface QuotaUsage {
+  /** 已用字节数（精确值，百分比按此计算） */
+  storageUsedBytes?: number;
   storageUsedMb: number;
   storageMaxMb: number | null;
   tokensUsedThisMonth: number;

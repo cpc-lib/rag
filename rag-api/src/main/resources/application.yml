@@ -125,3 +125,6 @@ rag:
 logging:
   level:
     com.rag: info
+  # 日志持久化：默认写到应用工作目录 logs/rag-api.log，可用 LOG_FILE 环境变量覆盖
+  file:
+    name: ${LOG_FILE:logs/rag-api.log}

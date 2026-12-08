@@ -24,6 +24,7 @@ rabbitmq-env/rabbitmq/
 
 # ---- 日志 ----
 *.log
+*.log.*
 
 # ---- OS ----
 .DS_Store

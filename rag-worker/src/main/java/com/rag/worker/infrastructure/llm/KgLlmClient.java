@@ -37,7 +37,7 @@ public class KgLlmClient {
         ObjectNode body = objectMapper.createObjectNode();
         body.put("model", model);
         body.put("temperature", 0.1);
-        body.put("max_tokens", 2048);
+        body.put("max_tokens", 4096);
         ArrayNode messages = body.putArray("messages");
         messages.addObject().put("role", "system").put("content", systemPrompt);
         messages.addObject().put("role", "user").put("content", userPrompt);

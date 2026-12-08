@@ -1,7 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 
-// 与 rag-api(8080) 同源代理：常规请求与 SSE 均走 /api，避免跨域
+// 与 rag-api 同源代理：常规请求与 SSE 均走 /api，避免跨域
+// 默认 8080；本机端口被占用时用环境变量覆盖，如 VITE_API_TARGET=http://localhost:18080
+const apiTarget = process.env.VITE_API_TARGET || 'http://localhost:8080';
+
 export default defineConfig({
   plugins: [react()],
   build: {
@@ -22,12 +25,12 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://localhost:8080',
+        target: apiTarget,
         changeOrigin: true,
       },
       // WebSocket：转码进度推送（ws 必须显式开启）
       '/ws': {
-        target: 'http://localhost:8080',
+        target: apiTarget,
         changeOrigin: true,
         ws: true,
       },

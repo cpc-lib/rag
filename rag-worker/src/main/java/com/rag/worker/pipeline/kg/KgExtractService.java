@@ -20,7 +20,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 文档知识图谱抽取服务：
@@ -46,6 +52,9 @@ public class KgExtractService {
     @Value("${rag.worker.kg.batch-max-tokens:1500}")
     private int batchMaxTokens = 1500;
 
+    @Value("${rag.worker.kg.batch-concurrency:2}")
+    private int batchConcurrency = 2;
+
     public record ExtractSummary(int batchCount, int failedBatches, int entityCount, int relationCount) {
     }
 
@@ -68,35 +77,61 @@ public class KgExtractService {
         List<String> entityTypes = parseEntityTypes(kb.getKgEntityTypes());
         String systemPrompt = buildSystemPrompt(entityTypes);
 
-        List<GraphModels.ChunkExtraction> extractions = new ArrayList<>();
-        int failedBatches = 0;
-        int totalEntities = 0;
-        int totalRelations = 0;
+        List<GraphModels.ChunkExtraction> extractions =
+                Collections.synchronizedList(new ArrayList<>());
+        AtomicInteger failedBatches = new AtomicInteger();
+        AtomicInteger totalEntities = new AtomicInteger();
+        AtomicInteger totalRelations = new AtomicInteger();
 
-        for (int i = 0; i < batches.size(); i++) {
-            checkStop(doc.getId());
-            ChunkBatch batch = batches.get(i);
-            try {
-                String userPrompt = "文档名称：" + doc.getFileName() + "\n文本内容：\n" + batch.text();
-                String raw = kgLlmClient.extractJson(
-                        chatModel.getBaseUrl(), chatModel.getApiKey(), chatModel.getModel(),
-                        systemPrompt, userPrompt);
-                GraphModels.ChunkExtraction parsed = parseExtractionJson(raw, batch.chunkIds());
-                if (parsed != null && (!parsed.entities().isEmpty() || !parsed.relations().isEmpty())) {
-                    extractions.add(parsed);
-                    totalEntities += parsed.entities().size();
-                    totalRelations += parsed.relations().size();
-                }
-            } catch (StoppedException e) {
-                throw e;
-            } catch (Exception e) {
-                failedBatches++;
-                log.warn("图谱单批抽取失败（跳过继续）doc={} batch={}/{}: {}",
-                        doc.getId(), i + 1, batches.size(), e.getMessage());
+        int concurrency = Math.max(1, Math.min(batchConcurrency, batches.size()));
+        ExecutorService pool = Executors.newFixedThreadPool(concurrency);
+        try {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < batches.size(); i++) {
+                final int index = i;
+                futures.add(pool.submit(() -> {
+                    checkStop(doc.getId());
+                    ChunkBatch batch = batches.get(index);
+                    try {
+                        String userPrompt = "文档名称：" + doc.getFileName() + "\n文本内容：\n" + batch.text();
+                        String raw = kgLlmClient.extractJson(
+                                chatModel.getBaseUrl(), chatModel.getApiKey(), chatModel.getModel(),
+                                systemPrompt, userPrompt);
+                        GraphModels.ChunkExtraction parsed = parseExtractionJson(raw, batch.chunkIds());
+                        if (parsed != null && (!parsed.entities().isEmpty() || !parsed.relations().isEmpty())) {
+                            extractions.add(parsed);
+                            totalEntities.addAndGet(parsed.entities().size());
+                            totalRelations.addAndGet(parsed.relations().size());
+                        }
+                    } catch (StoppedException e) {
+                        throw e;
+                    } catch (Exception e) {
+                        failedBatches.incrementAndGet();
+                        log.warn("图谱单批抽取失败（跳过继续）doc={} batch={}/{}: {}",
+                                doc.getId(), index + 1, batches.size(), e.getMessage());
+                    }
+                    return null;
+                }));
             }
+            for (Future<?> future : futures) {
+                try {
+                    future.get();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException("知识图谱抽取被中断", e);
+                } catch (ExecutionException e) {
+                    if (e.getCause() instanceof StoppedException se) {
+                        throw se;
+                    }
+                    log.warn("图谱批次任务异常 doc={}: {}",
+                            doc.getId(), e.getCause() == null ? null : e.getCause().getMessage());
+                }
+            }
+        } finally {
+            pool.shutdownNow();
         }
 
-        if (failedBatches == batches.size() && batches.size() > 0) {
+        if (failedBatches.get() == batches.size() && batches.size() > 0) {
             throw new IllegalStateException("文档全部 " + batches.size() + " 个切片批次图谱抽取均失败");
         }
 
@@ -105,7 +140,7 @@ public class KgExtractService {
         if (!extractions.isEmpty()) {
             graphStore.upsertDocumentGraph(doc.getTenantId(), kb.getId(), doc.getId(), extractions);
         }
-        return new ExtractSummary(batches.size(), failedBatches, totalEntities, totalRelations);
+        return new ExtractSummary(batches.size(), failedBatches.get(), totalEntities.get(), totalRelations.get());
     }
 
     /** 合并相邻短切片为抽取批次，跳过无有效文本的纯图切片。 */
@@ -239,10 +274,12 @@ public class KgExtractService {
                 实体类型优先限定在：%s（若确有其他重要类型可使用简短中文名词）。
                 要求：
                 1. 只抽取文中明确提及的事实，禁止编造；
-                2. 实体名保持规范简洁，如有简称/英文名放入 aliases；
-                3. 关系词（relation）简洁明确（如：依赖、属于、负责、包含、部署于、调用、产生）；
-                4. 严格输出单个合法 JSON 对象，不要包含额外解释文字：
-                {"entities":[{"name":"实体名","type":"类型","description":"一句话描述","aliases":["别名"],"excerpt":"原文依据短句"}],"relations":[{"source":"起点实体名","target":"终点实体名","relation":"关系词","description":"关系说明","weight":1.0}]}
+                2. 每批最多输出 8 个实体、8 条关系，只保留最重要、最具代表性的；不要抽取文档名、章节名等泛化概念；
+                3. 实体名保持规范简洁，如有简称/英文名放入 aliases，aliases 最多 3 个；
+                4. description 不超过 40 字，excerpt 不超过 30 字，关系 description 不超过 30 字；
+                5. 关系词（relation）简洁明确（如：依赖、属于、负责、包含、部署于、调用、产生）；
+                6. 严格输出单个合法 JSON 对象，使用紧凑格式（不要缩进和多余换行），不要包含额外解释文字：
+                {"entities":[{"name":"实体名","type":"类型","description":"简短描述","aliases":["别名"],"excerpt":"原文短句"}],"relations":[{"source":"起点实体名","target":"终点实体名","relation":"关系词","description":"简短说明","weight":1.0}]}
                 """.formatted(String.join("、", entityTypes));
     }
 

@@ -116,10 +116,17 @@ rag:
     # 僵尸任务判定阈值（分钟）：需明显大于心跳间隔；进程崩溃后最迟该时长内重投
     stale-task-minutes: ${RAG_STALE_TASK_MINUTES:15}
     kg:
-      batch-concurrency: ${RAG_KG_BATCH_CONCURRENCY:2}
-      batch-max-tokens: ${RAG_KG_BATCH_MAX_TOKENS:1500}
-      llm-timeout-seconds: ${RAG_KG_LLM_TIMEOUT_SECONDS:90}
+      # 图谱抽取批次并发：单批 LLM 调用耗时约 80~150s，串行过慢，默认 4 路并行
+      batch-concurrency: ${RAG_KG_BATCH_CONCURRENCY:4}
+      # 单批输入 token 上限：输出已由 prompt 限制数量与长度，批次放大可减少调用次数
+      # 可用环境变量 RAG_KG_BATCH_MAX_TOKENS 覆盖
+      batch-max-tokens: ${RAG_KG_BATCH_MAX_TOKENS:3500}
+      # 单批 LLM 响应超时：实测单批约 80~150s，默认 90s 会大面积 ReadTimeout
+      llm-timeout-seconds: ${RAG_KG_LLM_TIMEOUT_SECONDS:600}
 
 logging:
   level:
     com.rag: info
+  # 日志持久化：默认写到应用工作目录 logs/rag-worker.log，可用 LOG_FILE 环境变量覆盖
+  file:
+    name: ${LOG_FILE:logs/rag-worker.log}

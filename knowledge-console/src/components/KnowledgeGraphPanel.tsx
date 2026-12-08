@@ -47,6 +47,17 @@ function colorOf(type: string): string {
   return TYPE_COLORS[type] || '#5b8ff9';
 }
 
+/** 从切片正文提取用于原文定位的纯文本片段：去掉转义换行与 Markdown 标记，便于在预览页匹配 */
+function locateSnippet(content?: string): string {
+  return (content || '')
+    .replace(/\\[nrt]/g, ' ')
+    .replace(/[#>*`_~|!-]/g, ' ')
+    .replace(/[[\]()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 24);
+}
+
 interface Props {
   kb: KnowledgeBase;
 }
@@ -535,9 +546,19 @@ export default function KnowledgeGraphPanel({ kb }: Props) {
                   ) : (
                     evidences.map((ev) => (
                       <Card key={`${ev.documentId}-${ev.chunkId}`} size="small">
-                        <Typography.Text strong style={{ fontSize: 12 }}>
-                          {ev.documentName} · 第 {ev.page + 1} 页
-                        </Typography.Text>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <Typography.Text strong style={{ fontSize: 12 }}>
+                            {ev.documentName} · 第 {ev.page + 1} 页
+                          </Typography.Text>
+                          <a
+                            href={`/preview/${ev.documentId}?name=${encodeURIComponent(ev.documentName)}&page=${ev.page}&q=${encodeURIComponent(locateSnippet(ev.content))}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ fontSize: 12 }}
+                          >
+                            查看原文
+                          </a>
+                        </div>
                         {ev.excerpt && (
                           <div style={{ fontSize: 12, color: '#1677ff', marginTop: 4 }}>依据：{ev.excerpt}</div>
                         )}

@@ -56,7 +56,9 @@ public class QuotaService {
         long storageUsed = storageUsedBytes(tenantId);
         long tokensUsed = tokensUsedThisMonth(tenantId);
         Map<String, Object> map = new LinkedHashMap<>();
-        map.put("storageUsedMb", storageUsed / 1024 / 1024);
+        map.put("storageUsedBytes", storageUsed);
+        // 保留两位小数的 MB，避免整型除法把不足 1MB 的真实用量显示成 0
+        map.put("storageUsedMb", Math.round(storageUsed / 1024.0 / 1024.0 * 100) / 100.0);
         map.put("storageMaxMb", tenant.getMaxStorageMb());
         map.put("tokensUsedThisMonth", tokensUsed);
         map.put("tokensMaxThisMonth", tenant.getMaxLlmTokensMonth());
