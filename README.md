@@ -108,12 +108,12 @@ flowchart TB
 ### 2. 启动中间件
 
 ```bash
-docker compose up -d mysql redis rustfs rustfs-init etcd elasticsearch milvus
+docker compose up -d mysql redis rustfs rustfs-init rabbitmq etcd elasticsearch milvus neo4j
 ```
 
-> **RabbitMQ 提示**：compose 中 `rabbitmq` 服务默认被注释，Worker 依赖它。本地运行前请取消注释后执行 `docker compose up -d rabbitmq`，或自备 RabbitMQ（5672 / 15672，guest/guest）。
+> 全部服务都在根 compose 中启用（含 RabbitMQ 与 Neo4j）。Neo4j Bolt `7687`、Browser 控制台 `http://localhost:7474`（默认 `neo4j / rag123456`）。
 
-所有中间件默认地址为 `127.0.0.1`（本机）。如果中间件部署在其他机器，启动后端时设置环境变量 `MIDDLEWARE_HOST=<中间件主机IP>` 即可整体切换，也可用 `MYSQL_HOST`、`RUSTFS_PORT`、`ES_PORT`、`MILVUS_PORT`、`ETCD_PORT` 等单独覆盖。
+所有中间件默认地址为 `127.0.0.1`（本机）。如果中间件部署在其他机器，启动后端时设置环境变量 `MIDDLEWARE_HOST=<中间件主机IP>` 即可整体切换，也可用 `MYSQL_HOST`、`RUSTFS_PORT`、`ES_PORT`、`MILVUS_PORT`、`NEO4J_HOST`、`ETCD_PORT` 等单独覆盖。
 
 ### 3. 初始化数据库
 
@@ -125,7 +125,7 @@ docker compose up -d mysql redis rustfs rustfs-init etcd elasticsearch milvus
    CREATE DATABASE rag DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
    ```
 
-2. 直接启动 rag-api，Flyway 会自动执行 `V1__init_schema.sql` 建表并写入种子数据。
+2. 直接启动 rag-api，Flyway 会自动执行 `db/migration/` 下的迁移脚本（`V1__init_schema.sql` 建表 + 后续版本增量，如 `V30__knowledge_graph.sql` 图谱字段）并写入种子数据。
 
 > 已有数据库：若库中残留旧的 `flyway_schema_history` 表（项目早期遗留），需先执行 `DROP TABLE flyway_schema_history;` 再启动，否则 Flyway 校验会失败。空库无需任何手动操作。
 >
@@ -579,7 +579,7 @@ direct exchange: rag.ingest（API / Worker 双侧幂等声明，持久化）
 
 ### 数据与对象存储
 
-持久层统一在 `rag-common`：25 个 `@TableName` 实体 + 普通 Mapper 接口 + `resources/mapper/*.xml`（insert/update/delete 均在 XML 中手写，软删除统一 `deleted=1`）。建表由 rag-api 的 Flyway `V1__init_schema.sql` 完成，worker 不引入 Flyway。
+持久层统一在 `rag-common`：26 个 `@TableName` 实体 + 普通 Mapper 接口 + `resources/mapper/*.xml`（insert/update/delete 均在 XML 中手写，软删除统一 `deleted=1`）。建表由 rag-api 的 Flyway 迁移脚本（`V1__init_schema.sql` + 后续增量）完成，worker 不引入 Flyway。
 
 | 表 | 作用 | 关键字段 / 约束 |
 |---|---|---|

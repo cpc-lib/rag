@@ -10,7 +10,7 @@
 
 | 模块 | 形态 | 端口 | 职责 |
 |---|---|---|---|
-| `rag-common` | 公共 jar（无服务） | 无 | 25 张表实体 + Mapper 接口 + MyBatis XML（`resources/mapper/`），被 api/worker 共享 |
+| `rag-common` | 公共 jar（无服务） | 无 | 26 张表实体 + Mapper 接口 + MyBatis XML（`resources/mapper/`），被 api/worker 共享 |
 | `rag-api` | Spring Boot 3.3.5 Web（Java 17） | 8080 | REST API、SSE 问答、鉴权、模型/租户/配额管理 |
 | `rag-worker` | Spring Boot 3.3.5 **非 Web**（Java 17） | 无 | RabbitMQ 消费者，文档解析/切片/Embedding/ES+Milvus 双写 |
 | `knowledge-console` | React 18 + TS + Vite 5 + Antd 5 | 5173 | 管理控制台，`/api` 代理到 8080 |
@@ -23,7 +23,7 @@
 docker compose up -d mysql redis rustfs rustfs-init rabbitmq etcd elasticsearch milvus neo4j
 ```
 
-MySQL 8.4 / Redis 7.4 / RustFS（9000 S3 API + 9001 控制台，S3 兼容对象存储，替代 MinIO）/ etcd 3.5 / ES 8.14 / Milvus 2.5 standalone。桶由 `rustfs-init`（amazon/aws-cli）自动建：`rag-files`（业务）、`a-bucket`（Milvus）。Milvus 的 `MINIO_ADDRESS/MINIO_ACCESS_KEY_ID/...` 是 Milvus 自身固定的变量名，指向 RustFS。
+MySQL 8.4 / Redis 7.4 / RustFS（9000 S3 API + 9001 控制台，S3 兼容对象存储，替代 MinIO）/ etcd 3.5 / ES 8.14 / Milvus 2.5 standalone / Neo4j 5.26 Community（Bolt 7687、Browser 7474，`neo4j/rag123456`）。桶由 `rustfs-init`（amazon/aws-cli）自动建：`rag-files`（业务）、`a-bucket`（Milvus）。Milvus 的 `MINIO_ADDRESS/MINIO_ACCESS_KEY_ID/...` 是 Milvus 自身固定的变量名，指向 RustFS。
 
 > 注意：`rabbitmq` 已并入根 compose（3.13-management，AMQP 5672 / 控制台 15672，guest/guest），Worker 直接可用；exchange `rag.ingest`。
 
@@ -91,8 +91,8 @@ cd knowledge-console && npm run build
 
 ### 3.2 rag-common 包结构 `com.rag.api.infrastructure.persistence`
 
-- `entity/` — 25 张表实体（`@TableName` + Lombok `@Data`，**无 @TableLogic**，逻辑删除由 XML 手写）
-- `mapper/` — 25 个 Mapper **普通接口**（不 extends BaseMapper），方法由 XML 实现
+- `entity/` — 26 张表实体（`@TableName` + Lombok `@Data`，**无 @TableLogic**，逻辑删除由 XML 手写）
+- `mapper/` — 26 个 Mapper **普通接口**（不 extends BaseMapper），方法由 XML 实现
 - `resources/mapper/*.xml` — 所有 DB CRUD 的唯一实现：SELECT 显式 `deleted = 0`（有该列的表）、删除统一 `UPDATE SET deleted = 1`、insert 用 `useGeneratedKeys`
 - `config/RagPersistenceAutoConfiguration` — MetaObjectHandler 自动填充：insert 补 `createdAt/updatedAt`、update 刷新 `updatedAt`；**必须判空 setValue，禁用 strictInsertFill**（普通接口 Mapper 不注册 TableInfo，strict 填充会静默跳过）；经 `AutoConfiguration.imports` 注册，api/worker 两端生效
 - 两端 yml 均已配置 `mybatis-plus.mapper-locations: classpath*:mapper/*.xml`；worker 的 `@MapperScan` 指向 `com.rag.api.infrastructure.persistence.mapper`
@@ -188,9 +188,9 @@ SSE 事件类型（ChatOrchestrator）：`session` / `search_start` / `search_re
 - 详细切片/多模态/语义边界规则见根文档 [RAG_DOCUMENT_PROCESSING_PIPELINE.md](RAG_DOCUMENT_PROCESSING_PIPELINE.md)（§1–§32），改 chunk 相关代码前必读
 - 估算 token 用 worker 的 `TokenCounter`（中文 1 字≈1 token，ASCII run≈len/4），**不要引入重量级 tokenizer**
 
-## 6. 数据模型（23 张业务表）
+## 6. 数据模型（26 张业务表）
 
-`tenant / sys_user / sys_menu / sys_tool / tenant_menu / user_feature / user_kb / user_prompt / knowledge_base / document / chunk / pipeline_task / prompt_template / model / tool_config / chat_session / chat_message / generated_image / subtitle / subtitle_cue / library_file / translate_lang`
+`tenant / sys_user / sys_menu / sys_tool / tenant_menu / user_feature / user_kb / user_prompt / knowledge_base / document / chunk / pipeline_task / prompt_template / model / tool_config / chat_session / chat_message / generated_image / subtitle / subtitle_cue / subtitle_cue_backup / library_file / upload_session / index_cleanup_task / video_playback_history / translate_lang`
 
 关键事实：
 - 用户角色 `user_type`：**0 平台管理员 / 1 租户管理员 / 2 普通用户**；租户编码 `tenant_code` 唯一且创建后不可改
